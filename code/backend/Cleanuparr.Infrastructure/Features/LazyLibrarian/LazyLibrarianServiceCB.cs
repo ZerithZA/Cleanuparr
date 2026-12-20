@@ -1,5 +1,7 @@
-﻿using Cleanuparr.Infrastructure.Features.Context;
+﻿using Cleanuparr.Domain.Entities;
+using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Persistence.Models.Configuration.MalwareBlocker;
 using Microsoft.Extensions.Logging;
 
@@ -7,18 +9,29 @@ namespace Cleanuparr.Infrastructure.Features.LazyLibrarian;
 
 public sealed class LazyLibrarianServiceCB : LazyLibrarianJobEvaluator
 {
-    public LazyLibrarianServiceCB(ILogger<LazyLibrarianServiceCB> logger, ILazyLibrarianService lazyLibrarianService)
-        : base(logger, lazyLibrarianService)
+    private readonly IFileBlockingService _fileBlockingService;
+
+    public LazyLibrarianServiceCB(
+        ILogger<LazyLibrarianServiceCB> logger,
+        ILazyLibrarianService lazyLibrarianService,
+        IFileBlockingService fileBlockingService
+    ) : base(logger, lazyLibrarianService)
     {
+        _fileBlockingService = fileBlockingService;
     }
 
     protected override async Task<ClientVerdict> CheckAsync(
         IDownloadService downloadService,
-        string hash,
+        string downloadId,
         IReadOnlyList<string> ignoredDownloads
     )
     {
-        BlockFilesResult result = await downloadService.BlockUnwantedFilesAsync(hash, ignoredDownloads);
+        if (downloadService is not IFileBlockingCapable capable)
+        {
+            return default;
+        }
+
+        BlockFilesResult result = await _fileBlockingService.BlockUnwantedFilesAsync(capable, downloadId, ignoredDownloads);
         ContentBlockerConfig config = ContextProvider.Get<ContentBlockerConfig>();
 
         return new ClientVerdict(
@@ -26,7 +39,7 @@ public sealed class LazyLibrarianServiceCB : LazyLibrarianJobEvaluator
             result.ShouldRemove,
             !result.IsPrivate || config.DeletePrivate,
             result.DeleteReason,
-            result.Torrent
+            result.Item
         );
     }
 }

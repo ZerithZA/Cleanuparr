@@ -80,7 +80,7 @@
             helpKey="queue-cleaner:failedImport.deletePrivate" />
         }
         <app-toggle label="Skip if Not Found in Client" [formField]="qcForm.failedSkipNotFound" [forceDisabled]="qcForm.failedSkipNotFound().disabled()"
-          hint="Skip failed import check for torrents not found in any enabled torrent client"
+          hint="Skip failed import check for downloads not found in any enabled client of their protocol (torrent or usenet)"
           helpKey="queue-cleaner:failedImport.skipIfNotFoundInClient" />
 
         <div class="form-divider"></div>
@@ -97,6 +97,16 @@
           [forceDisabled]="qcForm.failedPatterns().disabled()"
           helpKey="queue-cleaner:failedImport.patterns"
         />
+
+        <div class="form-divider"></div>
+
+        <app-toggle label="Force Import" [formField]="qcForm.failedForceImport"
+          hint="Imports a blocked download instead of striking it, when every reason the arr gave is safe to force past and every file it found belongs to the queue item"
+          helpKey="queue-cleaner:failedImport.forceImport"
+          featureId="force-import" />
+        <app-number-input label="Force Import Max Tries" [formField]="qcForm.failedForceImportMaxTries"
+          hint="Number of times to ask the arr to import one download before giving up on it"
+          helpKey="queue-cleaner:failedImport.forceImportMaxTries" />
       </div>
     </app-accordion>
 
@@ -180,6 +190,36 @@
       </div>
     </app-accordion>
 
+    <app-accordion header="Errored Downloads" subtitle="Settings for downloads the client reports as errored (not supported by some download clients)" [(expanded)]="erroredExpanded" featureId="errored-downloads">
+      <div class="form-stack">
+        <app-number-input label="Max Strikes" [formField]="qcForm.erroredMaxStrikes"
+          hint="Number of strikes before action is taken (0 to disable, min 3 to enable)"
+          [error]="qcForm.erroredMaxStrikes().errors()[0]?.message"
+          helpKey="queue-cleaner:errored.maxStrikes" />
+
+        <div class="form-divider"></div>
+
+        <app-toggle label="Ignore Private Torrents" [formField]="qcForm.erroredIgnorePrivate" [forceDisabled]="qcForm.erroredIgnorePrivate().disabled()"
+          hint="When enabled, private torrents will not be checked for being errored"
+          helpKey="queue-cleaner:errored.ignorePrivate" />
+        <app-toggle label="Change category instead of delete" [formField]="qcForm.erroredChangeCategory" [forceDisabled]="qcForm.erroredChangeCategory().disabled()"
+          hint="Changes the category to the post-import category set in your arr"
+          helpKey="queue-cleaner:errored.changeCategory" />
+        @if (!qcForm.erroredChangeCategory().value()) {
+          <app-toggle label="Delete Private from Client" [formField]="qcForm.erroredDeletePrivate" [forceDisabled]="qcForm.erroredDeletePrivate().disabled()"
+            hint="Disable this if you want to keep private torrents in the download client even if they are removed from the arrs"
+            helpKey="queue-cleaner:errored.deletePrivate" />
+        }
+
+        <div class="form-divider"></div>
+
+        <app-toggle label="Resume download after each strike" [checked]="true" [forceDisabled]="true"
+          hint="Cleanuparr asks the download client to resume an errored download every time it strikes it, giving it a chance to recover before the strike limit removes it" />
+        <app-toggle label="Reset strikes on recovery" [checked]="true" [forceDisabled]="true"
+          hint="Reset strike count when the download recovers from being errored" />
+      </div>
+    </app-accordion>
+
     <!-- Stalled Download Rules -->
     <app-accordion header="Stalled Download Rules" subtitle="Rules for detecting and handling stalled downloads" [(expanded)]="stallExpanded">
       @if (stallCoverage().hasGaps) {
@@ -187,10 +227,10 @@
           <ng-icon name="tablerAlertTriangle" size="16" class="coverage-warning__icon" />
           <div class="coverage-warning__content">
             <strong class="coverage-warning__title">Coverage Gaps Detected</strong>
-            <p class="coverage-warning__desc">Your stall rules don't cover all completion percentage ranges for all privacy types. Torrents in uncovered ranges won't be processed by stall rules.</p>
+            <p class="coverage-warning__desc">Your stall rules don't cover all completion percentage ranges for all privacy and content types. Torrents in uncovered ranges won't be processed by stall rules.</p>
             <div class="coverage-warning__gaps">
               @for (gap of stallCoverage().gaps; track $index) {
-                <div class="coverage-warning__gap"><strong>{{ gap.privacyType }} torrents:</strong> {{ gap.from }}% - {{ gap.to }}% completion not covered</div>
+                <div class="coverage-warning__gap"><strong>{{ gap.privacyType }} / {{ gap.contentType }} torrents:</strong> {{ gap.from }}% - {{ gap.to }}% completion not covered</div>
               }
             </div>
           </div>
@@ -220,6 +260,7 @@
           <div class="rule-card__badges">
             <app-badge [severity]="rule.enabled ? 'success' : 'default'">{{ rule.enabled ? 'Enabled' : 'Disabled' }}</app-badge>
             <app-badge severity="info">{{ rule.privacyType }}</app-badge>
+            <app-badge severity="info">{{ rule.contentType }}</app-badge>
             <app-badge>{{ rule.minCompletionPercentage }}% - {{ rule.maxCompletionPercentage }}%</app-badge>
           </div>
           <div class="rule-card__details">
@@ -246,10 +287,10 @@
           <ng-icon name="tablerAlertTriangle" size="16" class="coverage-warning__icon" />
           <div class="coverage-warning__content">
             <strong class="coverage-warning__title">Coverage Gaps Detected</strong>
-            <p class="coverage-warning__desc">Your slow rules don't cover all completion percentage ranges for all privacy types. Torrents in uncovered ranges won't be processed by slow rules.</p>
+            <p class="coverage-warning__desc">Your slow rules don't cover all completion percentage ranges for all privacy and content types. Torrents in uncovered ranges won't be processed by slow rules.</p>
             <div class="coverage-warning__gaps">
               @for (gap of slowCoverage().gaps; track $index) {
-                <div class="coverage-warning__gap"><strong>{{ gap.privacyType }} torrents:</strong> {{ gap.from }}% - {{ gap.to }}% completion not covered</div>
+                <div class="coverage-warning__gap"><strong>{{ gap.privacyType }} / {{ gap.contentType }} torrents:</strong> {{ gap.from }}% - {{ gap.to }}% completion not covered</div>
               }
             </div>
           </div>
@@ -279,6 +320,7 @@
           <div class="rule-card__badges">
             <app-badge [severity]="rule.enabled ? 'success' : 'default'">{{ rule.enabled ? 'Enabled' : 'Disabled' }}</app-badge>
             <app-badge severity="info">{{ rule.privacyType }}</app-badge>
+            <app-badge severity="info">{{ rule.contentType }}</app-badge>
             <app-badge>{{ rule.minCompletionPercentage }}% - {{ rule.maxCompletionPercentage }}%</app-badge>
             @if (rule.minSpeed) {
               <app-badge severity="warning">{{ rule.minSpeed }}</app-badge>
@@ -301,6 +343,16 @@
         <app-button variant="secondary" size="sm" (clicked)="openSlowModal()">
           <ng-icon name="tablerPlus" size="16" /> Add Slow Rule
         </app-button>
+      </div>
+    </app-accordion>
+
+    <!-- Usenet -->
+    <app-accordion header="Usenet" subtitle="Settings specific to Usenet download clients" [(expanded)]="usenetExpanded">
+      <div class="form-stack">
+        <app-toggle label="Remove failed SABnzbd downloads" [checked]="true" [forceDisabled]="true"
+          hint="Jobs SABnzbd marks as Failed are removed from the arr queue and SABnzbd, then searched again. Requires a SABnzbd download client."
+          helpKey="queue-cleaner:usenet.removeFailed"
+          featureId="usenet-queue-cleaner" />
       </div>
     </app-accordion>
 

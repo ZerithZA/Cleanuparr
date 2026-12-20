@@ -7,6 +7,8 @@ using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadCleaner.Services;
+using Cleanuparr.Infrastructure.Services;
+using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Features.DownloadRemover;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
@@ -16,7 +18,7 @@ using Cleanuparr.Infrastructure.Features.Jobs;
 using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Infrastructure.Features.Notifications;
 using Cleanuparr.Infrastructure.Features.Ollama;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
 using Cleanuparr.Infrastructure.Tests.TestHelpers;
@@ -25,12 +27,12 @@ using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Persistence.Providers;
-using MassTransit;
-using Microsoft.AspNetCore.SignalR;
+using System.Threading.Channels;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 
 namespace Cleanuparr.Infrastructure.Tests.Features.Jobs.Integration;
 
@@ -50,20 +52,25 @@ public class IntegrationTestFixture : IDisposable
     public FakeTimeProvider TimeProvider { get; private set; }
 
     // Mocks
-    public IBus MessageBus { get; private set; }
+    public Channel<QueueItemRemoveRequest> RemovalQueue { get; private set; }
     public IArrClientFactory ArrClientFactory { get; private set; }
     public IArrClient ArrClient { get; private set; }
-    public IArrQueueIterator ArrQueueIterator { get; private set; }
+    public IArrQueueReader ArrQueueReader { get; private set; }
     public IDownloadServiceFactory DownloadServiceFactory { get; private set; }
     public IBlocklistProvider BlocklistProvider { get; private set; }
     public IHardLinkFileService HardLinkFileService { get; private set; }
     public INotificationPublisher NotificationPublisher { get; private set; }
     public IDryRunInterceptor DryRunInterceptor { get; private set; }
     public ILazyLibrarianService LazyLibrarianService { get; private set; }
+    public IForceImportService ForceImportService { get; private set; }
+
+    public IQueueCheckService QueueCheckService { get; private set; }
+    public IFileBlockingService FileBlockingService { get; private set; }
     public ILazyLibrarianEvaluator LazyLibrarianServiceQC { get; private set; }
     public ILazyLibrarianEvaluator LazyLibrarianServiceCB { get; private set; }
     public IEventPublisher EventPublisherInterface { get; private set; } = null!;
-    public IHubContext<AppHub> HubContext { get; private set; }
+    public IEventNotifier EventNotifier { get; private set; }
+    public IStatusNotifier StatusNotifier { get; private set; }
     public ISeedingRulesCleanupService SeedingRulesService { get; private set; } = null!;
     public IUnlinkedDownloadsService UnlinkedService { get; private set; } = null!;
     public IDeadTorrentService DeadTorrentService { get; private set; } = null!;
@@ -82,19 +89,31 @@ public class IntegrationTestFixture : IDisposable
         Cache = new MemoryCache(new MemoryCacheOptions());
         TimeProvider = new FakeTimeProvider();
 
-        MessageBus = Substitute.For<IBus>();
+        RemovalQueue = Channel.CreateUnbounded<QueueItemRemoveRequest>();
         ArrClientFactory = Substitute.For<IArrClientFactory>();
         ArrClient = Substitute.For<IArrClient>();
-        ArrQueueIterator = Substitute.For<IArrQueueIterator>();
+        ArrQueueReader = Substitute.For<IArrQueueReader>();
         DownloadServiceFactory = Substitute.For<IDownloadServiceFactory>();
         BlocklistProvider = Substitute.For<IBlocklistProvider>();
         HardLinkFileService = Substitute.For<IHardLinkFileService>();
         NotificationPublisher = Substitute.For<INotificationPublisher>();
         DryRunInterceptor = Substitute.For<IDryRunInterceptor>();
         LazyLibrarianService = Substitute.For<ILazyLibrarianService>();
+        ForceImportService = Substitute.For<IForceImportService>();
+        QueueCheckService = new QueueCheckService(
+            Substitute.For<ILogger<QueueCheckService>>(),
+            Substitute.For<IStriker>(),
+            Substitute.For<IQueueRuleEvaluator>(),
+            Substitute.For<IDryRunInterceptor>());
+        FileBlockingService = new FileBlockingService(
+            Substitute.For<ILogger<FileBlockingService>>(),
+            Substitute.For<IFilenameEvaluator>(),
+            Substitute.For<IBlocklistProvider>(),
+            Substitute.For<IDryRunInterceptor>());
         LazyLibrarianServiceQC = Substitute.For<ILazyLibrarianEvaluator>();
         LazyLibrarianServiceCB = Substitute.For<ILazyLibrarianEvaluator>();
-        HubContext = CreateMockHubContext();
+        EventNotifier = Substitute.For<IEventNotifier>();
+        StatusNotifier = Substitute.For<IStatusNotifier>();
         AiImportBudget = Substitute.For<IAiImportBudget>();
         AiImportBudget.CanCallOllama().Returns(true);
 
@@ -111,10 +130,6 @@ public class IntegrationTestFixture : IDisposable
         DryRunInterceptor.IsDryRunEnabled().Returns(false);
         DryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>()).ReturnsForAnyArgs(Task.CompletedTask);
 
-        MessageBus.Publish(default(QueueItemRemoveRequest)!, default)
-            .ReturnsForAnyArgs(Task.CompletedTask)
-            .AndDoes(ci => CapturedMessages.Add(ci[0]));
-
         // Seed a JobRun so EventPublisher FK constraints are satisfied
         JobRunId = Guid.NewGuid();
         EventsContext.JobRuns.Add(new JobRun { Id = JobRunId, Type = JobType.QueueCleaner });
@@ -126,11 +141,13 @@ public class IntegrationTestFixture : IDisposable
     {
         EventPublisher = new EventPublisher(
             EventsContext,
-            HubContext,
+            EventNotifier,
             Substitute.For<ILogger<EventPublisher>>(),
             NotificationPublisher,
             DryRunInterceptor,
-            new SqliteDatabaseProvider());
+            // The wall clock, not the fixture's fake: event timestamps still come from entity initializers.
+            new SqliteDatabaseProvider(),
+            System.TimeProvider.System);
 
         // Expose EventPublisher as both concrete and interface
         EventPublisherInterface = EventPublisher;
@@ -152,24 +169,37 @@ public class IntegrationTestFixture : IDisposable
 
         SeedingRulesService = new SeedingRulesCleanupService(
             Substitute.For<ILogger<SeedingRulesCleanupService>>(),
-            DataContext);
+            DataContext,
+            new SeedingRuleEvaluator(),
+            DryRunInterceptor,
+            EventPublisher,
+            System.TimeProvider.System);
         UnlinkedService = new UnlinkedDownloadsService(
             Substitute.For<ILogger<UnlinkedDownloadsService>>(),
             DataContext,
-            HardLinkFileService);
+            HardLinkFileService,
+            new CategoryChangeService(DryRunInterceptor, EventPublisher));
         DeadTorrentService = new DeadTorrentService(
             Substitute.For<ILogger<DeadTorrentService>>(),
             DataContext,
-            Striker);
+            TimeProvider,
+            Striker,
+            new CategoryChangeService(DryRunInterceptor, EventPublisher));
         OrphanedFilesService = new OrphanedFilesCleanupService(
             Substitute.For<ILogger<OrphanedFilesCleanupService>>(),
             DataContext,
             TimeProvider,
-            DryRunInterceptor);
+            DryRunInterceptor,
+            EventPublisher);
     }
 
     public List<QueueItemRemoveRequest> GetCapturedRemoveRequests()
     {
+        while (RemovalQueue.Reader.TryRead(out QueueItemRemoveRequest? request))
+        {
+            CapturedMessages.Add(request);
+        }
+
         return CapturedMessages
             .OfType<QueueItemRemoveRequest>()
             .DistinctBy(r => r.Target.DownloadId)
@@ -188,31 +218,23 @@ public class IntegrationTestFixture : IDisposable
     }
 
     /// <summary>
-    /// Configures the IArrQueueIterator to invoke the callback with the given records
-    /// when Iterate is called for any instance.
+    /// Configures the IArrQueueReader to return the given records for any instance.
     /// </summary>
-    public void SetupArrQueueIterator(params QueueRecord[] records)
+    public void SetupArrQueueReader(params QueueRecord[] records)
     {
-        ArrQueueIterator.Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>())
-            .Returns(ci =>
-            {
-                var callback = ci.Arg<Func<IReadOnlyList<QueueRecord>, Task>>();
-                return callback(records);
-            });
+        ArrQueueReader.ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns(records.ToList());
     }
 
     /// <summary>
     /// Creates a NSubstitute IDownloadService mock with default configuration.
     /// </summary>
-    public IDownloadService CreateMockDownloadService(
+    public IMockDownloadService CreateMockDownloadService(
         string clientName = "Test qBittorrent",
         DownloadClientTypeName typeName = DownloadClientTypeName.qBittorrent,
         DownloadClientType type = DownloadClientType.Torrent)
     {
-        var mock = Substitute.For<IDownloadService>();
+        var mock = Substitute.For<IMockDownloadService>();
         mock.ClientConfig.Returns(new DownloadClientConfig
         {
             Id = Guid.NewGuid(),
@@ -256,16 +278,18 @@ public class IntegrationTestFixture : IDisposable
         CapturedMessages.Clear();
 
         // Recreate all NSubstitute mocks to clear received call state
-        MessageBus = Substitute.For<IBus>();
+        RemovalQueue = Channel.CreateUnbounded<QueueItemRemoveRequest>();
         ArrClientFactory = Substitute.For<IArrClientFactory>();
         ArrClient = Substitute.For<IArrClient>();
-        ArrQueueIterator = Substitute.For<IArrQueueIterator>();
+        ArrQueueReader = Substitute.For<IArrQueueReader>();
         DownloadServiceFactory = Substitute.For<IDownloadServiceFactory>();
         BlocklistProvider = Substitute.For<IBlocklistProvider>();
+        ForceImportService = Substitute.For<IForceImportService>();
         HardLinkFileService = Substitute.For<IHardLinkFileService>();
         NotificationPublisher = Substitute.For<INotificationPublisher>();
         DryRunInterceptor = Substitute.For<IDryRunInterceptor>();
-        HubContext = CreateMockHubContext();
+        EventNotifier = Substitute.For<IEventNotifier>();
+        StatusNotifier = Substitute.For<IStatusNotifier>();
         AiImportBudget = Substitute.For<IAiImportBudget>();
         AiImportBudget.CanCallOllama().Returns(true);
 
@@ -275,16 +299,6 @@ public class IntegrationTestFixture : IDisposable
 
         // Clear static state
         Striker.RecurringHashes.Clear();
-    }
-
-    private static IHubContext<AppHub> CreateMockHubContext()
-    {
-        var hubContext = Substitute.For<IHubContext<AppHub>>();
-        var clients = Substitute.For<IHubClients>();
-        var clientProxy = Substitute.For<IClientProxy>();
-        clients.All.Returns(clientProxy);
-        hubContext.Clients.Returns(clients);
-        return hubContext;
     }
 
     public void Dispose()

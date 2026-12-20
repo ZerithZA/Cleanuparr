@@ -1,5 +1,8 @@
 using System.IO.Enumeration;
 using Cleanuparr.Domain.Entities;
+using Cleanuparr.Infrastructure.Events.Interfaces;
+using Cleanuparr.Infrastructure.Extensions;
+using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence;
@@ -17,17 +20,20 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
     private readonly DataContext _dataContext;
     private readonly TimeProvider _timeProvider;
     private readonly IDryRunInterceptor _dryRunInterceptor;
+    private readonly IEventPublisher _eventPublisher;
 
     public OrphanedFilesCleanupService(
         ILogger<OrphanedFilesCleanupService> logger,
         DataContext dataContext,
         TimeProvider timeProvider,
-        IDryRunInterceptor dryRunInterceptor)
+        IDryRunInterceptor dryRunInterceptor,
+        IEventPublisher eventPublisher)
     {
         _logger = logger;
         _dataContext = dataContext;
         _timeProvider = timeProvider;
         _dryRunInterceptor = dryRunInterceptor;
+        _eventPublisher = eventPublisher;
     }
 
     public async Task ProcessAsync(IReadOnlyList<IDownloadService> downloadServices, CancellationToken cancellationToken)
@@ -78,6 +84,7 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
         // Build set of content paths claimed by active torrents across clients that have ScanDirectories configured.
         HashSet<string> claimedPaths = new(StringComparer.OrdinalIgnoreCase);
         HashSet<Guid> skippedClientIds = new();
+        HashSet<string> reservedDestinations = new();
 
         foreach (IDownloadService downloadService in downloadServices)
         {
@@ -86,7 +93,13 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
                 continue;
             }
 
-            bool success = await TryAddClaimedPathsAsync(downloadService, claimedPaths);
+            if (downloadService is not IOrphanClaimsCapable orphanClaimsCapableService)
+            {
+                skippedClientIds.Add(downloadService.ClientConfig.Id);
+                continue;
+            }
+
+            bool success = await TryAddClaimedPathsAsync(orphanClaimsCapableService, claimedPaths);
             if (!success)
             {
                 skippedClientIds.Add(downloadService.ClientConfig.Id);
@@ -99,9 +112,11 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
         {
             if (skippedClientIds.Contains(clientConfig.DownloadClientConfigId))
             {
-                _logger.LogWarning("skip | torrents are unavailable or empty | {name}", clientConfig.DownloadClientConfig.Name);
+                _logger.LogWarning("skip | torrents are unavailable | {name}", clientConfig.DownloadClientConfig.Name);
                 continue;
             }
+
+            ContextProvider.SetDownloadClient(clientConfig.DownloadClientConfig);
 
             string normalizedOrphanedDir = Path.GetFullPath(clientConfig.OrphanedDirectory)
                 .TrimEnd(Path.DirectorySeparatorChar);
@@ -118,7 +133,7 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
 
                 try
                 {
-                    ProcessDirectory(scanDir, claimedPaths, clientConfig, normalizedOrphanedDir, cancellationToken);
+                    await ProcessDirectoryAsync(scanDir, claimedPaths, reservedDestinations, clientConfig, normalizedOrphanedDir, cancellationToken);
                 }
                 catch (OperationCanceledException)
                 {
@@ -130,42 +145,121 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
                 }
             }
 
-            PurgeOrphanedDirectory(clientConfig, cancellationToken);
+            await PurgeOrphanedDirectoryAsync(clientConfig, cancellationToken);
         }
     }
 
-    private async Task<bool> TryAddClaimedPathsAsync(IDownloadService downloadService, HashSet<string> claimedPaths)
+    private async Task<bool> TryAddClaimedPathsAsync(IOrphanClaimsCapable downloadService, HashSet<string> claimedPaths)
     {
         DownloadClientConfig downloadClient = downloadService.ClientConfig;
-        List<ITorrentItemWrapper> torrents;
+        IReadOnlyList<string> clientClaimedPaths;
+        int torrentCount;
+
         try
         {
-            torrents = await downloadService.GetAllTorrentsLite();
+            List<IDownloadItem> torrents = await downloadService.GetAllDownloadsLite();
+            torrentCount = torrents.Count;
+
+            if (torrentCount is 0)
+            {
+                _logger.LogInformation("No torrents found in the download client | {Name}", downloadClient.Name);
+            }
+
+            clientClaimedPaths = await BuildClaimedPathsAsync(downloadService, torrents);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to get torrents | {name}", downloadClient.Name);
+            _logger.LogError(ex, "Failed to get torrents | {Name}", downloadClient.Name);
             return false;
         }
 
-        if (torrents.Count is 0)
-        {
-            _logger.LogDebug("No torrents found | {name}", downloadClient.Name);
-            return false;
-        }
-
-        foreach (string claimedPath in await downloadService.GetClaimedPathsAsync(torrents))
+        foreach (string claimedPath in clientClaimedPaths)
         {
             claimedPaths.Add(claimedPath);
         }
 
-        _logger.LogDebug("Loaded {count} torrents | {name}", torrents.Count, downloadClient.Name);
+        _logger.LogDebug("Loaded {Count} torrents | {Name}", torrentCount, downloadClient.Name);
         return true;
     }
 
-    private void ProcessDirectory(
+    private async Task<IReadOnlyList<string>> BuildClaimedPathsAsync(IOrphanClaimsCapable downloadService, IReadOnlyList<IDownloadItem> downloads)
+    {
+        HashSet<string> claimed = new(StringComparer.OrdinalIgnoreCase);
+
+        if (downloadService is IFileListingCapable fileListingService)
+        {
+            foreach (IDownloadItem torrent in downloads)
+            {
+                IReadOnlyCollection<string> relativeFilePaths;
+                try
+                {
+                    relativeFilePaths = await fileListingService.GetRelativeFilePathsAsync(torrent);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "failed to resolve files, falling back to name | {Name}", torrent.Name);
+                    relativeFilePaths = [];
+                }
+
+                foreach (string path in BuildClaimedPaths(downloadService.ClientConfig, torrent, relativeFilePaths))
+                {
+                    claimed.Add(path);
+                }
+            }
+        }
+
+        if (downloadService is IClientClaimedPathsCapable clientClaimsService)
+        {
+            foreach (string path in await clientClaimsService.GetClientClaimedPathsAsync(downloads))
+            {
+                claimed.Add(path);
+            }
+        }
+
+        return claimed.ToList();
+    }
+
+    /// <summary>
+    /// The top-level entries a download occupies.
+    /// </summary>
+    private static List<string> BuildClaimedPaths(DownloadClientConfig downloadClient, IDownloadItem torrent, IReadOnlyCollection<string> relativeFilePaths)
+    {
+        List<string> claimed = [];
+        if (string.IsNullOrEmpty(torrent.SavePath))
+        {
+            return claimed;
+        }
+
+        claimed.Add(downloadClient.RemapAndTrim(torrent.SavePath));
+
+        IReadOnlyCollection<string> sources = relativeFilePaths;
+        if (sources.Count == 0 && !string.IsNullOrEmpty(torrent.Name))
+        {
+            sources = [torrent.Name];
+        }
+
+        foreach (string relativePath in sources)
+        {
+            string firstSegment = FirstSegment(relativePath);
+            if (!string.IsNullOrEmpty(firstSegment))
+            {
+                claimed.Add(downloadClient.RemapAndTrim(Path.Combine(torrent.SavePath, firstSegment)));
+            }
+        }
+
+        return claimed;
+    }
+
+    private static string FirstSegment(string relativePath)
+    {
+        string[] parts = relativePath.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length > 0 ? parts[0] : string.Empty;
+    }
+
+    private async Task ProcessDirectoryAsync(
         string directory,
         HashSet<string> claimedPaths,
+        HashSet<string> reservedDestinations,
         OrphanedFilesConfig clientConfig,
         string normalizedOrphanedDir,
         CancellationToken cancellationToken)
@@ -197,6 +291,12 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
                     continue;
                 }
 
+                if (HoldsClaimedPath(normalizedPath, claimedPaths))
+                {
+                    _logger.LogDebug("skip | holds claimed path | {Path}", normalizedPath);
+                    continue;
+                }
+
                 string entryName = Path.GetFileName(normalizedPath);
                 if (clientConfig.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, entryName, ignoreCase: true)))
                 {
@@ -223,8 +323,9 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
                 _logger.LogInformation("orphaned entry found | {path}", normalizedPath);
 
                 string capturedEntry = normalizedPath;
-                string capturedOrphanedDir = normalizedOrphanedDir;
-                _dryRunInterceptor.Intercept(() => MoveToOrphanedDirectory(capturedEntry, capturedOrphanedDir));
+                string destination = ResolveDestination(capturedEntry, normalizedOrphanedDir, reservedDestinations);
+                _dryRunInterceptor.Intercept(() => MoveToOrphanedDirectory(capturedEntry, destination));
+                await PublishMovedAsync(capturedEntry, destination);
             }
             catch (OperationCanceledException)
             {
@@ -237,19 +338,28 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
         }
     }
 
-    private void MoveToOrphanedDirectory(string path, string orphanedDirectory)
+    /// <summary>
+    /// Whether any claimed path lives inside the entry, which makes the entry an ancestor to keep.
+    /// </summary>
+    private static bool HoldsClaimedPath(string entry, HashSet<string> claimedPaths)
+    {
+        string prefix = entry + Path.DirectorySeparatorChar;
+        return claimedPaths.Any(claimedPath => claimedPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private string ResolveDestination(string path, string orphanedDirectory, HashSet<string> reservedDestinations)
     {
         string entryName = Path.GetFileName(path);
         string destination = Path.Combine(orphanedDirectory, entryName);
 
-        if (Path.Exists(destination))
+        if (IsTaken(destination))
         {
             const int maxAttempts = 100;
             string timestamp = _timeProvider.GetUtcNow().ToString("yyyyMMddHHmmss");
             destination = Path.Combine(orphanedDirectory, $"{entryName}_{timestamp}");
 
             int counter = 1;
-            while (Path.Exists(destination))
+            while (IsTaken(destination))
             {
                 if (counter > maxAttempts)
                 {
@@ -261,7 +371,16 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
             }
         }
 
-        Directory.CreateDirectory(orphanedDirectory);
+        reservedDestinations.Add(destination);
+        return destination;
+
+        // Dry run moves nothing, so Path.Exists alone would hand out the same name twice.
+        bool IsTaken(string candidate) => Path.Exists(candidate) || reservedDestinations.Contains(candidate);
+    }
+
+    private void MoveToOrphanedDirectory(string path, string destination)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
@@ -318,7 +437,7 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
         }
     }
 
-    private void PurgeOrphanedDirectory(OrphanedFilesConfig clientConfig, CancellationToken cancellationToken)
+    private async Task PurgeOrphanedDirectoryAsync(OrphanedFilesConfig clientConfig, CancellationToken cancellationToken)
     {
         if (!clientConfig.PurgeAfterHours.HasValue)
         {
@@ -342,25 +461,58 @@ public sealed class OrphanedFilesCleanupService : IOrphanedFilesCleanupService
                 continue;
             }
 
+            string capturedPath = filePath;
+            int hours = clientConfig.PurgeAfterHours.Value;
+
             try
             {
-                int hours = clientConfig.PurgeAfterHours.Value;
-
-                if (Directory.Exists(filePath))
-                {
-                    Directory.Delete(filePath, recursive: true);
-                }
-                else
-                {
-                    File.Delete(filePath);
-                }
-
-                _logger.LogInformation("Purged old orphaned entry ({hours}h+) | {path}", hours, filePath);
+                _dryRunInterceptor.Intercept(() => DeleteOrphanedEntry(capturedPath, hours));
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Failed to purge orphaned entry: {path}", filePath);
+                continue;
             }
+
+            await PublishPurgedAsync(capturedPath, hours);
+        }
+    }
+
+    private void DeleteOrphanedEntry(string path, int purgeAfterHours)
+    {
+        if (Directory.Exists(path))
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        else
+        {
+            File.Delete(path);
+        }
+
+        _logger.LogInformation("Purged old orphaned entry ({PurgeAfterHours}h+) | {Path}", purgeAfterHours, path);
+    }
+
+    private async Task PublishMovedAsync(string source, string destination)
+    {
+        try
+        {
+            await _eventPublisher.PublishOrphanedFileMoved(source, destination);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to publish orphaned entry moved event: {Path}", source);
+        }
+    }
+
+    private async Task PublishPurgedAsync(string path, int purgeAfterHours)
+    {
+        try
+        {
+            await _eventPublisher.PublishOrphanedFilePurged(path, purgeAfterHours);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to publish orphaned entry purged event: {Path}", path);
         }
     }
 }

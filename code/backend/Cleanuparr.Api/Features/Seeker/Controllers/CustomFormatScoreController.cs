@@ -1,3 +1,4 @@
+using Cleanuparr.Api.Common;
 using Cleanuparr.Api.Features.Seeker.Contracts.Responses;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Persistence;
@@ -17,12 +18,14 @@ public sealed class CustomFormatScoreController : ControllerBase
     private readonly DataContext _dataContext;
     private readonly EventsContext _eventsContext;
     private readonly IDatabaseProvider _databaseProvider;
+    private readonly TimeProvider _timeProvider;
 
-    public CustomFormatScoreController(DataContext dataContext, EventsContext eventsContext, IDatabaseProvider databaseProvider)
+    public CustomFormatScoreController(DataContext dataContext, EventsContext eventsContext, IDatabaseProvider databaseProvider, TimeProvider timeProvider)
     {
         _dataContext = dataContext;
         _eventsContext = eventsContext;
         _databaseProvider = databaseProvider;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -46,15 +49,7 @@ public sealed class CustomFormatScoreController : ControllerBase
             page = 1;
         }
 
-        if (pageSize < 1)
-        {
-            pageSize = 50;
-        }
-
-        if (pageSize > 500)
-        {
-            pageSize = 500;
-        }
+        pageSize = Pagination.NormalizePageSize(pageSize);
 
         var query = _eventsContext.CustomFormatScoreEntries
             .AsNoTracking()
@@ -76,7 +71,7 @@ public sealed class CustomFormatScoreController : ControllerBase
             query = query.Where(e => e.QualityProfileName == qualityProfile);
         }
 
-        if (itemType.HasValue)
+        if (itemType.HasValue && !EnumSentinel.IsUnknown(itemType.Value))
         {
             InstanceType typeValue = itemType.Value;
             query = query.Where(e => e.ItemType == typeValue);
@@ -197,8 +192,7 @@ public sealed class CustomFormatScoreController : ControllerBase
         [FromQuery] SortDirection? sortDirection = null)
     {
         if (page < 1) page = 1;
-        if (pageSize < 1) pageSize = 50;
-        if (pageSize > 500) pageSize = 500;
+        pageSize = Pagination.NormalizePageSize(pageSize);
 
         bool ascending = sortDirection.HasValue
             ? sortDirection.Value == SortDirection.Asc
@@ -206,7 +200,7 @@ public sealed class CustomFormatScoreController : ControllerBase
 
         string orderByClause = BuildUpgradeOrderByClause(sortBy, ascending);
 
-        DateTimeOffset? cutoff = days > 0 ? DateTimeOffset.UtcNow.AddDays(-days) : null;
+        DateTimeOffset? cutoff = days > 0 ? _timeProvider.GetUtcNow().AddDays(-days) : null;
         string? searchPattern = string.IsNullOrWhiteSpace(search)
             ? null
             : EventsContext.GetLikePattern(search);
@@ -291,7 +285,7 @@ public sealed class CustomFormatScoreController : ControllerBase
             ArrInstanceId = r.ArrInstanceId,
             ExternalItemId = r.ExternalItemId,
             EpisodeId = r.EpisodeId,
-            ItemType = Enum.Parse<InstanceType>(r.ItemType, ignoreCase: true),
+            ItemType = EnumSentinel.ParseOrUnknown<InstanceType>(r.ItemType),
             Title = r.Title,
             PreviousScore = r.PreviousScore,
             NewScore = r.NewScore,
@@ -407,7 +401,7 @@ public sealed class CustomFormatScoreController : ControllerBase
         int unmonitored = totalTracked - monitored;
 
         // Count upgrades in the last 7 days
-        var sevenDaysAgo = DateTimeOffset.UtcNow.AddDays(-7);
+        DateTimeOffset sevenDaysAgo = _timeProvider.GetUtcNow().AddDays(-7);
         var recentHistory = await _eventsContext.CustomFormatScoreHistory
             .AsNoTracking()
             .Where(h => h.RecordedAt >= sevenDaysAgo)

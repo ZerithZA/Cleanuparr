@@ -66,11 +66,14 @@ public class StatusControllerTests : IDisposable
         IActionResult result = await _controller.GetMediaManagersStatus();
 
         // Assert: the list drives the response, so a forgotten member would vanish from the UI.
+        // The Unknown sentinel is not a media manager.
         Dictionary<string, List<InstanceConnectionResponse>> status = AsDictionary(result);
-        foreach (InstanceType type in Enum.GetValues<InstanceType>())
+        foreach (InstanceType type in EnumSentinel.SelectableValues<InstanceType>())
         {
             status.ShouldContainKey(type.ToString());
         }
+
+        status.ShouldNotContainKey(EnumSentinel.Unknown);
     }
 
     [Fact]
@@ -119,6 +122,21 @@ public class StatusControllerTests : IDisposable
             .ShouldBeOfType<SystemStatusResponse>();
         status.MediaManagers[nameof(InstanceType.Radarr)].InstanceCount.ShouldBe(2);
         status.MediaManagers[nameof(InstanceType.LazyLibrarian)].InstanceCount.ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task GetSystemStatus_MeasuresUpTimeFromTheProcessStart()
+    {
+        // Act
+        IActionResult result = await _controller.GetSystemStatus();
+
+        // Assert
+        SystemStatusResponse status = result.ShouldBeOfType<OkObjectResult>().Value
+            .ShouldBeOfType<SystemStatusResponse>();
+        status.Application.UpTime.ShouldBeGreaterThan(TimeSpan.Zero);
+        status.Application.UpTime.ShouldBe(
+            DateTimeOffset.UtcNow - status.Application.StartTime.ToUniversalTime(),
+            TimeSpan.FromSeconds(5));
     }
 
     [Fact]

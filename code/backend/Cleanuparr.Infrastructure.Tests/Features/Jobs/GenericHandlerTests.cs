@@ -2,6 +2,7 @@
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Events.Interfaces;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
@@ -9,6 +10,7 @@ using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.Jobs;
 using Cleanuparr.Infrastructure.Helpers;
 using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
+using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Events;
@@ -17,7 +19,8 @@ using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Cleanuparr.Persistence.Models.Configuration.General;
 using Cleanuparr.Persistence.Models.Configuration.MalwareBlocker;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
-using MassTransit;
+using System.Threading.Channels;
+using Microsoft.EntityFrameworkCore;
 using Cleanuparr.Infrastructure.Interceptors;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -41,12 +44,13 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             Substitute.For<ILogger<GenericHandler>>(),
             _fixture.DataContext,
             _fixture.Cache,
-            _fixture.MessageBus,
+            _fixture.RemovalQueue.Writer,
             _fixture.ArrClientFactory,
-            _fixture.ArrQueueIterator,
+            _fixture.ArrQueueReader,
             _fixture.DownloadServiceFactory,
             _fixture.EventPublisher,
-            _fixture.DryRunInterceptor);
+            _fixture.DryRunInterceptor,
+            _fixture.ForceImportService);
     }
 
     #region GetRecordSearchItem
@@ -84,6 +88,22 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
     }
 
     [Fact]
+    public void GetRecordSearchItem_SportarrPack_ReturnsEpisodeSearchItem()
+    {
+        // Arrange
+        var record = NewRecord(seriesId: 10, episodeId: 99, seasonNumber: 3);
+
+        // Act
+        var item = _handler.PublicGetRecordSearchItem(InstanceType.Sportarr, 1f, record, isPack: true);
+
+        // Assert
+        var seriesItem = item.ShouldBeOfType<SeriesSearchItem>();
+        seriesItem.Id.ShouldBe(99);
+        seriesItem.SeriesId.ShouldBe(10);
+        seriesItem.SearchType.ShouldBe(SeriesSearchType.Episode);
+    }
+
+    [Fact]
     public void GetRecordSearchItem_Radarr_ReturnsMovieIdSearchItem()
     {
         // Arrange
@@ -118,6 +138,19 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
 
         // Act
         var item = _handler.PublicGetRecordSearchItem(InstanceType.Readarr, 1f, record);
+
+        // Assert
+        item.Id.ShouldBe(42);
+    }
+
+    [Fact]
+    public void GetRecordSearchItem_Chaptarr_ReturnsBookIdSearchItem()
+    {
+        // Arrange
+        QueueRecord record = NewRecord(bookId: 42);
+
+        // Act
+        SearchItem item = _handler.PublicGetRecordSearchItem(InstanceType.Chaptarr, 1f, record);
 
         // Assert
         item.Id.ShouldBe(42);
@@ -290,7 +323,7 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             DeleteReason.FailedImport);
 
         // Assert
-        await _fixture.MessageBus.DidNotReceiveWithAnyArgs().Publish(default(object)!, default(CancellationToken));
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -313,11 +346,35 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport);
 
         // Assert
-        await _fixture.MessageBus.Received(1)
-            .Publish(Arg.Any<QueueItemRemoveRequest>(), Arg.Any<CancellationToken>());
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(1);
         await _fixture.EventPublisher.Received(1).PublishAsync(
             EventType.DownloadMarkedForDeletion, Arg.Any<string>(), Arg.Any<EventSeverity>(),
             Arg.Any<Action<AppEvent>?>(), Arg.Any<Guid?>(), Arg.Any<Guid?>(), Arg.Any<bool?>());
+    }
+
+    [Fact]
+    public async Task PublishQueueItemRemoveRequest_DryRunEnabled_StampsTheMessageAsDryRun()
+    {
+        // Arrange
+        var arrConfig = new ArrConfig { Type = InstanceType.Sonarr, Instances = [] };
+        var instance = new ArrInstance
+        {
+            Name = "s",
+            Url = new Uri("http://s"),
+            ApiKey = "k",
+            ArrConfig = arrConfig,
+            Version = 4f,
+        };
+        var record = NewRecord(seriesId: 1, episodeId: 2);
+        _fixture.DryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act
+        await _handler.PublicPublishQueueItemRemoveRequest(
+            instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport);
+
+        // Assert
+        QueueItemRemoveRequest request = _fixture.RemovalQueue.ShouldHaveSingle();
+        request.IsDryRun.ShouldBeTrue();
     }
 
     [Fact]
@@ -340,8 +397,7 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             instance, record, isPack: false, removeFromClient: false, DeleteReason.Stalled);
 
         // Assert
-        await _fixture.MessageBus.Received(1)
-            .Publish(Arg.Any<QueueItemRemoveRequest>(), Arg.Any<CancellationToken>());
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(1);
     }
 
     [Fact]
@@ -364,8 +420,7 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport);
 
         // Assert
-        await _fixture.MessageBus.Received(1)
-            .Publish(Arg.Any<QueueItemRemoveRequest>(), Arg.Any<CancellationToken>());
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(1);
     }
 
     [Fact]
@@ -383,22 +438,36 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
         };
         QueueRecord record = NewRecord(seriesId: 1, episodeId: 2);
         string key = CacheKeys.DownloadMarkedForRemoval(record.DownloadId, instance.Url);
-        bool markedWhenPublished = false;
 
-        _fixture.MessageBus
-            .When(bus => bus.Publish(Arg.Any<QueueItemRemoveRequest>(), Arg.Any<CancellationToken>()))
-            .Do(_ => markedWhenPublished = _fixture.Cache.TryGetValue(key, out bool _));
+        MarkOrderSpyChannelWriter spyWriter = new(
+            _fixture.RemovalQueue.Writer,
+            () => _fixture.Cache.TryGetValue(key, out bool _));
+
+        TestHandler handler = new(
+            Substitute.For<ILogger<GenericHandler>>(),
+            _fixture.DataContext,
+            _fixture.Cache,
+            spyWriter,
+            _fixture.ArrClientFactory,
+            _fixture.ArrQueueReader,
+            _fixture.DownloadServiceFactory,
+            _fixture.EventPublisher,
+            _fixture.DryRunInterceptor,
+            _fixture.ForceImportService);
 
         // Act
-        await _handler.PublicPublishQueueItemRemoveRequest(
+        await handler.PublicPublishQueueItemRemoveRequest(
             instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport);
 
-        // Assert
-        markedWhenPublished.ShouldBeTrue();
+        // Assert: the mark was already set at the moment of the write
+        spyWriter.MarkWasSetAtWrite.ShouldBe(true);
+
+        // Assert: a successful write leaves the mark set afterwards too
+        _fixture.Cache.TryGetValue(key, out bool _).ShouldBeTrue();
     }
 
     [Fact]
-    public async Task PublishQueueItemRemoveRequest_PublishThrows_RemovesMark()
+    public async Task PublishQueueItemRemoveRequest_Published_ForgetsThePendingForceImport()
     {
         // Arrange
         ArrConfig arrConfig = new() { Type = InstanceType.Sonarr, Instances = [] };
@@ -411,17 +480,13 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             Version = 4f,
         };
         QueueRecord record = NewRecord(seriesId: 1, episodeId: 2);
-        string key = CacheKeys.DownloadMarkedForRemoval(record.DownloadId, instance.Url);
 
-        _fixture.MessageBus
-            .Publish(Arg.Any<QueueItemRemoveRequest>(), Arg.Any<CancellationToken>())
-            .Returns(Task.FromException(new InvalidOperationException("bus is down")));
+        // Act
+        await _handler.PublicPublishQueueItemRemoveRequest(
+            instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport);
 
-        // Act & Assert
-        await Should.ThrowAsync<InvalidOperationException>(() => _handler.PublicPublishQueueItemRemoveRequest(
-            instance, record, isPack: false, removeFromClient: true, DeleteReason.FailedImport));
-
-        _fixture.Cache.TryGetValue(key, out bool _).ShouldBeFalse();
+        // Assert: the download leaving the queue is a removal, not an import
+        _fixture.ForceImportService.Received(1).Forget(instance, record.DownloadId);
     }
 
     #endregion
@@ -552,6 +617,29 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
         _handler.CapturedDownloadClients[0].Name.ShouldBe("enabled-1");
     }
 
+    // A rolled-back build has no service for a client kind it does not know.
+    // The job must never see the row.
+    [Theory]
+    [InlineData("TypeName")]
+    [InlineData("Type")]
+    public async Task ExecuteAsync_ExcludesDownloadClientsOfAnUnknownKind(string column)
+    {
+        // Arrange
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext, name: "supported", enabled: true);
+        DownloadClientConfig unknown = TestDataContextFactory.AddDownloadClient(
+            _fixture.DataContext, name: "from the future", typeName: DownloadClientTypeName.Deluge, enabled: true);
+        await _fixture.DataContext.Database.ExecuteSqlRawAsync(
+            $"UPDATE download_clients SET \"{column}\" = 'fromthefuture' WHERE \"Id\" = {{0}}",
+            unknown.Id);
+
+        // Act
+        await _handler.ExecuteAsync();
+
+        // Assert
+        _handler.CapturedDownloadClients.ShouldNotBeNull();
+        _handler.CapturedDownloadClients!.Select(c => c.Name).ShouldBe(["supported"]);
+    }
+
     #endregion
 
     private static QueueRecord NewRecord(
@@ -577,6 +665,32 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             AlbumId = albumId,
             BookId = bookId,
         };
+    }
+
+    /// <summary>
+    /// Wraps a real channel writer and records, at the moment of the write, whether the given probe is true.
+    /// </summary>
+    private sealed class MarkOrderSpyChannelWriter : ChannelWriter<QueueItemRemoveRequest>
+    {
+        private readonly ChannelWriter<QueueItemRemoveRequest> _inner;
+        private readonly Func<bool> _probe;
+
+        public bool? MarkWasSetAtWrite { get; private set; }
+
+        public MarkOrderSpyChannelWriter(ChannelWriter<QueueItemRemoveRequest> inner, Func<bool> probe)
+        {
+            _inner = inner;
+            _probe = probe;
+        }
+
+        public override bool TryWrite(QueueItemRemoveRequest item)
+        {
+            MarkWasSetAtWrite = _probe();
+            return _inner.TryWrite(item);
+        }
+
+        public override ValueTask<bool> WaitToWriteAsync(CancellationToken cancellationToken = default) =>
+            _inner.WaitToWriteAsync(cancellationToken);
     }
 
     /// <summary>
@@ -606,13 +720,14 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             ILogger<GenericHandler> logger,
             DataContext dataContext,
             IMemoryCache cache,
-            IBus messageBus,
+            ChannelWriter<QueueItemRemoveRequest> removalQueue,
             IArrClientFactory arrClientFactory,
-            IArrQueueIterator arrQueueIterator,
+            IArrQueueReader arrQueueReader,
             IDownloadServiceFactory downloadServiceFactory,
             IEventPublisher eventPublisher,
-            IDryRunInterceptor dryRunInterceptor)
-            : base(logger, dataContext, cache, messageBus, arrClientFactory, arrQueueIterator, downloadServiceFactory, eventPublisher, dryRunInterceptor)
+            IDryRunInterceptor dryRunInterceptor,
+            IForceImportService forceImportService)
+            : base(logger, dataContext, cache, removalQueue, arrClientFactory, arrQueueReader, downloadServiceFactory, eventPublisher, dryRunInterceptor, forceImportService)
         {
         }
 
@@ -654,7 +769,14 @@ public class GenericHandlerTests : IClassFixture<JobHandlerFixture>
             bool skipSearch = false,
             DownloadClientConfig? downloadClient = null,
             bool changeCategory = false)
-            => PublishQueueItemRemoveRequest(instance, record, isPack, removeFromClient, deleteReason, skipSearch, downloadClient, changeCategory);
+            => PublishQueueItemRemoveRequest(instance, isPack ? [record, record] : [record], removeFromClient, deleteReason, skipSearch, downloadClient, changeCategory);
+
+        public Task PublicPublishQueueItemRemoveRequest(
+            ArrInstance instance,
+            IReadOnlyList<QueueRecord> records,
+            bool removeFromClient,
+            DeleteReason deleteReason)
+            => PublishQueueItemRemoveRequest(instance, records, removeFromClient, deleteReason);
 
         public async Task<IReadOnlyList<IDownloadService>> PublicGetInitializedDownloadServicesAsync()
             => await GetInitializedDownloadServicesAsync();

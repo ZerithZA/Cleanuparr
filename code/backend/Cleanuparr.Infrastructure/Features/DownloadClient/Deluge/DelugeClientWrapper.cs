@@ -26,17 +26,17 @@ public sealed class DelugeClientWrapper : IDelugeClientWrapper
     public Task<DelugeContents?> GetTorrentFiles(string hash)
         => _client.GetTorrentFiles(hash);
 
-    public Task<DelugeTorrent?> GetTorrent(string hash)
-        => _client.GetTorrent(hash);
-
-    public Task<DelugeTorrentExtended?> GetTorrentExtended(string hash)
-        => _client.GetTorrentExtended(hash);
-
     public Task<List<DownloadStatus>?> GetStatusForAllTorrents()
         => _client.GetStatusForAllTorrents();
 
     public Task DeleteTorrents(List<string> hashes, bool removeData)
         => _client.DeleteTorrents(hashes, removeData);
+
+    public Task PauseTorrents(List<string> hashes)
+        => _client.PauseTorrents(hashes);
+
+    public Task ResumeTorrents(List<string> hashes)
+        => _client.ResumeTorrents(hashes);
 
     public Task ChangeFilesPriority(string hash, List<int> priorities)
         => _client.ChangeFilesPriority(hash, priorities);

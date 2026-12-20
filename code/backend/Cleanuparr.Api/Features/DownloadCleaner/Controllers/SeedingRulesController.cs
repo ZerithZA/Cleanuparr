@@ -68,6 +68,11 @@ public class SeedingRulesController : ControllerBase
                 return this.ProblemResult(StatusCodes.Status404NotFound, $"Download client with ID {downloadClientId} not found");
             }
 
+            if (!client.TypeName.SupportsCapability(DownloadClientCapability.SeedingCleanup))
+            {
+                return this.ProblemResult(StatusCodes.Status400BadRequest, $"Seeding rules are not supported for {client.TypeName}");
+            }
+
             var existingRules = await SeedingRuleHelper.GetForClientAsync(_dataContext, client);
 
             if (ruleDto.Priority.HasValue && existingRules.Any(r => r.Priority == ruleDto.Priority.Value))
@@ -86,7 +91,7 @@ public class SeedingRulesController : ControllerBase
             _logger.LogInformation("Created seeding rule: {RuleName} with ID: {RuleId} for client {ClientId}",
                 rule.Name, rule.Id, downloadClientId);
 
-            return CreatedAtAction(nameof(GetSeedingRules), new { downloadClientId }, rule);
+            return CreatedAtAction(nameof(GetSeedingRules), new { downloadClientId }, SeedingRuleResponse.From(rule));
         }
         finally
         {
@@ -115,6 +120,7 @@ public class SeedingRulesController : ControllerBase
             existingRule.MinSeedTime = ruleDto.MinSeedTime;
             existingRule.MaxSeedTime = ruleDto.MaxSeedTime;
             existingRule.DeleteSourceFiles = ruleDto.DeleteSourceFiles;
+            existingRule.Action = ruleDto.Action;
             // Priority is intentionally NOT updated here — use the reorder endpoint
 
             if (existingRule is ITagFilterable tagFilterable)
@@ -139,7 +145,7 @@ public class SeedingRulesController : ControllerBase
 
             _logger.LogInformation("Updated seeding rule: {RuleName} with ID: {RuleId}", existingRule.Name, id);
 
-            return Ok(existingRule);
+            return Ok(SeedingRuleResponse.From(existingRule));
         }
         finally
         {
@@ -253,6 +259,7 @@ public class SeedingRulesController : ControllerBase
                 MinSeeders = dto.MinSeeders,
                 MaxInactiveDays = dto.MaxInactiveDays,
                 DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
             },
             DownloadClientTypeName.Deluge => new DelugeSeedingRule
             {
@@ -267,6 +274,7 @@ public class SeedingRulesController : ControllerBase
                 MaxSeedTime = dto.MaxSeedTime,
                 MinSeeders = dto.MinSeeders,
                 DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
             },
             DownloadClientTypeName.Transmission => new TransmissionSeedingRule
             {
@@ -283,6 +291,7 @@ public class SeedingRulesController : ControllerBase
                 MaxSeedTime = dto.MaxSeedTime,
                 MinSeeders = dto.MinSeeders,
                 DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
             },
             DownloadClientTypeName.uTorrent => new UTorrentSeedingRule
             {
@@ -297,6 +306,7 @@ public class SeedingRulesController : ControllerBase
                 MaxSeedTime = dto.MaxSeedTime,
                 MinSeeders = dto.MinSeeders,
                 DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
             },
             DownloadClientTypeName.rTorrent => new RTorrentSeedingRule
             {
@@ -310,6 +320,21 @@ public class SeedingRulesController : ControllerBase
                 MinSeedTime = dto.MinSeedTime,
                 MaxSeedTime = dto.MaxSeedTime,
                 DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
+            },
+            DownloadClientTypeName.Amule => new AmuleSeedingRule
+            {
+                DownloadClientConfigId = clientId,
+                Name = dto.Name.Trim(),
+                Categories = categories,
+                TrackerPatterns = trackerPatterns,
+                Priority = priority,
+                PrivacyType = dto.PrivacyType,
+                MaxRatio = dto.MaxRatio,
+                MinSeedTime = dto.MinSeedTime,
+                MaxSeedTime = dto.MaxSeedTime,
+                DeleteSourceFiles = dto.DeleteSourceFiles,
+                Action = dto.Action,
             },
             _ => throw new ArgumentOutOfRangeException(nameof(typeName), typeName, "Unsupported download client type")
         };
@@ -334,6 +359,9 @@ public class SeedingRulesController : ControllerBase
             case RTorrentSeedingRule rtorrent:
                 _dataContext.RTorrentSeedingRules.Add(rtorrent);
                 break;
+            case AmuleSeedingRule amule:
+                _dataContext.AmuleSeedingRules.Add(amule);
+                break;
         }
     }
 
@@ -355,6 +383,9 @@ public class SeedingRulesController : ControllerBase
                 break;
             case RTorrentSeedingRule rtorrent:
                 _dataContext.RTorrentSeedingRules.Remove(rtorrent);
+                break;
+            case AmuleSeedingRule amule:
+                _dataContext.AmuleSeedingRules.Remove(amule);
                 break;
         }
     }

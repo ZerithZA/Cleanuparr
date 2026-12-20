@@ -152,7 +152,7 @@ public class NotifiarrProxyTests
         await proxy.SendNotification(CreatePayload(), CreateConfig());
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Trace, "sending notification");
+        _logger.HasLogContaining(LogLevel.Trace, "sending notification").ShouldBeTrue();
     }
 
     #endregion
@@ -198,7 +198,7 @@ public class NotifiarrProxyTests
         // Act & Assert
         var ex = await Should.ThrowAsync<NotifiarrException>(() =>
             proxy.SendNotification(CreatePayload(), CreateConfig()));
-        ex.Message.ShouldContain("unable to send notification", Case.Insensitive);
+        ex.Message.ShouldContain("Unable to send notification");
     }
 
     [Fact]
@@ -211,7 +211,7 @@ public class NotifiarrProxyTests
         // Act & Assert
         var ex = await Should.ThrowAsync<NotifiarrException>(() =>
             proxy.SendNotification(CreatePayload(), CreateConfig()));
-        ex.Message.ShouldContain("unable to send notification", Case.Insensitive);
+        ex.Message.ShouldContain("Unable to send notification");
     }
 
     #endregion

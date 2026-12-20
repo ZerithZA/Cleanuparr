@@ -1,6 +1,9 @@
 using Cleanuparr.Api.Features.General.Contracts.Requests;
+using Cleanuparr.Api.Features.General.Contracts.Responses;
 using Cleanuparr.Api.Features.General.Controllers;
 using Cleanuparr.Api.Tests.TestHelpers;
+using Cleanuparr.Infrastructure.Features.DryRun;
+using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Http.DynamicHttpClientSystem;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.General;
@@ -20,6 +23,7 @@ public class GeneralConfigControllerTests : IDisposable
     private readonly DataContext _dataContext;
     private readonly EventsContext _eventsContext;
     private readonly IDynamicHttpClientFactory _dynamicHttpClientFactory;
+    private readonly DryRunActivity _dryRunActivity;
     private readonly GeneralConfigController _controller;
 
     public GeneralConfigControllerTests()
@@ -27,9 +31,10 @@ public class GeneralConfigControllerTests : IDisposable
         _dataContext = ConfigControllerTestDataFactory.CreateDataContext();
         _eventsContext = ConfigControllerTestDataFactory.CreateEventsContext();
         _dynamicHttpClientFactory = Substitute.For<IDynamicHttpClientFactory>();
+        _dryRunActivity = new DryRunActivity();
 
         var logger = Substitute.For<ILogger<GeneralConfigController>>();
-        _controller = new GeneralConfigController(logger, _dataContext);
+        _controller = new GeneralConfigController(logger, _dataContext, _dryRunActivity);
 
         // Mount a DefaultHttpContext with a ServiceProvider that resolves IDynamicHttpClientFactory
         var services = new ServiceCollection();
@@ -38,12 +43,15 @@ public class GeneralConfigControllerTests : IDisposable
         {
             HttpContext = new DefaultHttpContext { RequestServices = services.BuildServiceProvider() },
         };
+
+        Striker.RecurringHashes.Clear();
     }
 
     public void Dispose()
     {
         _dataContext.Dispose();
         _eventsContext.Dispose();
+        Striker.RecurringHashes.Clear();
         GC.SuppressFinalize(this);
     }
 
@@ -55,7 +63,7 @@ public class GeneralConfigControllerTests : IDisposable
 
         // Assert
         var ok = result.ShouldBeOfType<OkObjectResult>();
-        ok.Value.ShouldBeOfType<GeneralConfig>();
+        ok.Value.ShouldBeOfType<GeneralConfigResponse>();
     }
 
     [Fact]
@@ -71,7 +79,6 @@ public class GeneralConfigControllerTests : IDisposable
             HttpTimeout = 60,
             HttpSendUserAgent = true,
             StatusCheckEnabled = false,
-            EncryptionKey = existing.EncryptionKey,
             IgnoredDownloads = new List<string> { "ignored-item" },
             StrikeInactivityWindowHours = 48,
             Log = MatchingLogRequest(existing.Log),
@@ -79,7 +86,7 @@ public class GeneralConfigControllerTests : IDisposable
         };
 
         // Act
-        var result = await _controller.UpdateGeneralConfig(request, _eventsContext);
+        var result = await _controller.UpdateGeneralConfig(request);
 
         // Assert
         result.ShouldBeOfType<OkObjectResult>();
@@ -102,14 +109,13 @@ public class GeneralConfigControllerTests : IDisposable
         var request = new UpdateGeneralConfigRequest
         {
             HttpTimeout = 0,
-            EncryptionKey = existing.EncryptionKey,
             StrikeInactivityWindowHours = 24,
             Log = MatchingLogRequest(existing.Log),
             Auth = new UpdateAuthConfigRequest(),
         };
 
         // Act / Assert
-        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request, _eventsContext));
+        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request));
     }
 
     [Fact]
@@ -120,14 +126,13 @@ public class GeneralConfigControllerTests : IDisposable
         var request = new UpdateGeneralConfigRequest
         {
             HttpTimeout = 60,
-            EncryptionKey = existing.EncryptionKey,
             StrikeInactivityWindowHours = 200,
             Log = MatchingLogRequest(existing.Log),
             Auth = new UpdateAuthConfigRequest(),
         };
 
         // Act / Assert
-        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request, _eventsContext));
+        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request));
     }
 
     [Fact]
@@ -138,7 +143,6 @@ public class GeneralConfigControllerTests : IDisposable
         var request = new UpdateGeneralConfigRequest
         {
             HttpTimeout = 60,
-            EncryptionKey = existing.EncryptionKey,
             StrikeInactivityWindowHours = 24,
             ConnectivityCheckEnabled = true,
             ConnectivityCheckUrls = new List<string>(),
@@ -147,7 +151,60 @@ public class GeneralConfigControllerTests : IDisposable
         };
 
         // Act / Assert
-        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request, _eventsContext));
+        await Should.ThrowAsync<Exception>(() => _controller.UpdateGeneralConfig(request));
+    }
+
+    [Fact]
+    public async Task UpdateGeneralConfig_DryRunDisabled_RequestsAPurgeAfterSaving()
+    {
+        // Arrange
+        var config = await _dataContext.GeneralConfigs.FirstAsync();
+        config.DryRun = true;
+        await _dataContext.SaveChangesAsync();
+
+        var request = new UpdateGeneralConfigRequest
+        {
+            DryRun = false,
+            HttpTimeout = 60,
+            StrikeInactivityWindowHours = 24,
+            Log = MatchingLogRequest(config.Log),
+            Auth = new UpdateAuthConfigRequest(),
+        };
+
+        // Act
+        await _controller.UpdateGeneralConfig(request);
+
+        // Assert
+        (await _dryRunActivity.WaitForPurgeRequestAsync(CancellationToken.None)).ShouldBeTrue();
+
+        var saved = await _dataContext.GeneralConfigs.AsNoTracking().FirstAsync();
+        saved.DryRun.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task UpdateGeneralConfig_DryRunStaysOnOrStaysOff_RequestsNoPurge()
+    {
+        // Arrange - dry run stays on
+        var config = await _dataContext.GeneralConfigs.FirstAsync();
+        config.DryRun = true;
+        await _dataContext.SaveChangesAsync();
+
+        var request = new UpdateGeneralConfigRequest
+        {
+            DryRun = true,
+            HttpTimeout = 60,
+            StrikeInactivityWindowHours = 24,
+            Log = MatchingLogRequest(config.Log),
+            Auth = new UpdateAuthConfigRequest(),
+        };
+
+        // Act
+        await _controller.UpdateGeneralConfig(request);
+
+        // Assert
+        Task<bool> waitTask = _dryRunActivity.WaitForPurgeRequestAsync(CancellationToken.None).AsTask();
+        await Task.Yield();
+        waitTask.IsCompleted.ShouldBeFalse();
     }
 
     [Fact]

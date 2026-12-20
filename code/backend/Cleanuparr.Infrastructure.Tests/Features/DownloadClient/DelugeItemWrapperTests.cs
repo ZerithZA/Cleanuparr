@@ -29,7 +29,7 @@ public class DelugeItemWrapperTests
         var wrapper = new DelugeItemWrapper(downloadStatus);
 
         // Act
-        var result = wrapper.Hash;
+        var result = wrapper.DownloadId;
 
         // Assert
         result.ShouldBe(expectedHash);
@@ -48,7 +48,7 @@ public class DelugeItemWrapperTests
         var wrapper = new DelugeItemWrapper(downloadStatus);
 
         // Act
-        var result = wrapper.Hash;
+        var result = wrapper.DownloadId;
 
         // Assert
         result.ShouldBe(string.Empty);
@@ -243,6 +243,48 @@ public class DelugeItemWrapperTests
 
         // Assert
         result.ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(DelugeState.Error, true)]
+    [InlineData(DelugeState.Downloading, false)]
+    [InlineData(DelugeState.Seeding, false)]
+    [InlineData(DelugeState.Paused, false)]
+    public void IsErrored_ReturnsCorrectValue(DelugeState state, bool expected)
+    {
+        // Arrange
+        var downloadStatus = new DownloadStatus
+        {
+            State = state,
+            Trackers = new List<Tracker>(),
+            DownloadLocation = "/test/path"
+        };
+        var wrapper = new DelugeItemWrapper(downloadStatus);
+
+        // Act
+        var result = wrapper.IsErrored();
+
+        // Assert
+        result.ShouldBe(expected);
+    }
+
+    [Fact]
+    public void ErrorMessage_ReturnsNull()
+    {
+        // Arrange
+        var downloadStatus = new DownloadStatus
+        {
+            State = DelugeState.Error,
+            Trackers = new List<Tracker>(),
+            DownloadLocation = "/test/path"
+        };
+        var wrapper = new DelugeItemWrapper(downloadStatus);
+
+        // Act
+        var result = wrapper.ErrorMessage;
+
+        // Assert
+        result.ShouldBeNull();
     }
 
     [Fact]
@@ -470,5 +512,41 @@ public class DelugeItemWrapperTests
 
         // Assert
         result.ShouldBe(42);
+    }
+
+    [Fact]
+    public void TrackerHealth_ReturnsUnsupported()
+    {
+        // Arrange
+        var downloadStatus = new DownloadStatus
+        {
+            Trackers = new List<Tracker>(),
+            DownloadLocation = "/test/path"
+        };
+        var wrapper = new DelugeItemWrapper(downloadStatus);
+
+        // Act
+        var result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unsupported);
+    }
+
+    [Fact]
+    public void AddedOn_ReturnsNull()
+    {
+        // Arrange
+        var downloadStatus = new DownloadStatus
+        {
+            Trackers = new List<Tracker>(),
+            DownloadLocation = "/test/path"
+        };
+        var wrapper = new DelugeItemWrapper(downloadStatus);
+
+        // Act
+        var result = wrapper.AddedOn;
+
+        // Assert
+        result.ShouldBeNull();
     }
 }

@@ -2,6 +2,7 @@ export interface InstanceSearchStat {
   instanceId: string;
   instanceName: string;
   instanceType: string;
+  instanceVersion: number;
   itemsTracked: number;
   totalSearchCount: number;
   lastSearchedAt: string | null;
@@ -10,6 +11,25 @@ export interface InstanceSearchStat {
   cycleItemsSearched: number;
   cycleItemsTotal: number;
   cycleStartedAt: string | null;
+  cycleItemsRemaining: number;
+  cycleCompletedAt: string | null;
+  lastCycleStartedAt: string | null;
+  lastCycleCompletedAt: string | null;
+  funnel: InstanceFunnel | null;
+}
+
+export interface InstanceFunnel {
+  libraryItems: number;
+  releasedItems: number;
+  monitoredItems: number;
+  tagFilteredItems: number;
+  eligibleUnits: number;
+  queuedUnits: number;
+  recentlyGrabbedUnits: number;
+  restingUnits: number;
+  searchedUnits: number;
+  remainingUnits: number;
+  countedAt: string;
 }
 
 export interface SearchStatsSummary {
@@ -34,6 +54,13 @@ export enum SeekerSearchReason {
   Replacement = 'Replacement',
 }
 
+export enum SeekerContentKind {
+  Standard = 'Standard',
+  Daily = 'Daily',
+  Anime = 'Anime',
+  Special = 'Special',
+}
+
 export enum SearchCommandStatus {
   Pending = 'Pending',
   Started = 'Started',
@@ -55,4 +82,43 @@ export interface SearchEvent {
   grabbedItems: string[] | null;
   cycleId: string | null;
   isDryRun: boolean;
+  contentKind: SeekerContentKind | null;
+}
+
+export enum SeekerExclusionReason {
+  NotReleased = 'NotReleased',
+  InGracePeriod = 'InGracePeriod',
+  NotAvailable = 'NotAvailable',
+  NotMonitored = 'NotMonitored',
+  SkipTag = 'SkipTag',
+  MissingIncludeTag = 'MissingIncludeTag',
+  NothingToSearch = 'NothingToSearch',
+  UpgradesDisabled = 'UpgradesDisabled',
+  InQueue = 'InQueue',
+  RecentlyGrabbed = 'RecentlyGrabbed',
+  Resting = 'Resting',
+  SearchedThisCycle = 'SearchedThisCycle',
+  PostponedOrCancelled = 'PostponedOrCancelled',
+}
+
+export interface SeekerPreviewUnit {
+  name: string;
+  reason: SeekerSearchReason;
+  contentKind: SeekerContentKind | null;
+}
+
+export interface SeekerPreviewExclusion {
+  name: string;
+  reason: SeekerExclusionReason;
+  consecutiveMisses?: number;
+  restCyclesLeft?: number;
+  restUntil?: string;
+}
+
+export interface SeekerPreview {
+  funnel: InstanceFunnel;
+  cycleWaitingUntil: string | null;
+  randomPick: boolean;
+  nextUp: SeekerPreviewUnit[];
+  excluded: SeekerPreviewExclusion[];
 }

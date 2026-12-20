@@ -15,15 +15,22 @@ const DISCORD_PROVIDER: NotificationProviderDto = {
   name: 'Discord alerts',
   type: NotificationProviderType.Discord,
   isEnabled: true,
+  includeImages: true,
   events: {
     onFailedImportStrike: true,
     onStalledStrike: false,
     onSlowStrike: false,
     onQueueItemDeleted: true,
     onDownloadCleaned: false,
+    onDownloadStopped: false,
     onCategoryChanged: false,
     onSearchTriggered: false,
     onSearchItemGrabbed: false,
+    onForceImported: false,
+    onErroredStrike: false,
+    onSeekerCycleCompleted: true,
+    onOrphanedFileMoved: true,
+    onOrphanedFilePurged: true,
   },
   configuration: { webhookUrl: 'https://discord.com/api/webhooks/abc' },
 };
@@ -33,15 +40,22 @@ const TELEGRAM_PROVIDER: NotificationProviderDto = {
   name: 'Telegram alerts',
   type: NotificationProviderType.Telegram,
   isEnabled: false,
+  includeImages: true,
   events: {
     onFailedImportStrike: false,
     onStalledStrike: false,
     onSlowStrike: true,
     onQueueItemDeleted: false,
     onDownloadCleaned: false,
+    onDownloadStopped: false,
     onCategoryChanged: false,
     onSearchTriggered: false,
     onSearchItemGrabbed: false,
+    onForceImported: false,
+    onErroredStrike: false,
+    onSeekerCycleCompleted: false,
+    onOrphanedFileMoved: false,
+    onOrphanedFilePurged: false,
   },
   configuration: { botToken: 'token', chatId: '-100' },
 };
@@ -67,7 +81,7 @@ interface Setup {
 
 describe('NotificationsComponent', () => {
   beforeEach(() => {
-    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
   });
 
   afterEach(() => {
@@ -133,7 +147,7 @@ describe('NotificationsComponent', () => {
     ]);
 
     const rows = root(fixture).querySelectorAll<HTMLElement>('.provider-row__events');
-    expect(texts(rows[0], '.event-tag')).toEqual(['Failed Import', 'Queue Deleted']);
+    expect(texts(rows[0], '.event-tag')).toEqual(['Failed Import', 'Queue Deleted', 'Seeker Cycle Completed', 'Orphaned File Moved', 'Orphaned File Purged']);
     expect(texts(rows[1], '.event-tag')).toEqual(['Slow']);
   });
 
@@ -142,6 +156,17 @@ describe('NotificationsComponent', () => {
 
     expect(root(fixture).querySelectorAll('.provider-row')).toHaveLength(0);
     expect(root(fixture).textContent).toContain('No notification providers');
+    expect(root(fixture).querySelectorAll('app-button')).toHaveLength(1);
+    expect(root(fixture).querySelector('app-empty-state app-button')).not.toBeNull();
+  });
+
+  it('opens the provider selection modal from the empty state button', () => {
+    const { fixture, component } = setup([]);
+
+    root(fixture).querySelector<HTMLButtonElement>('app-empty-state app-button button')!.click();
+    fixture.detectChanges();
+
+    expect(component.selectionModalVisible()).toBe(true);
   });
 
   it('opens the create modal for the type picked in the selection modal', () => {
@@ -153,11 +178,13 @@ describe('NotificationsComponent', () => {
     expect(texts(root(fixture), '.provider-card__name')).toEqual([
       'Apprise',
       'Discord',
+      'Email',
       'Gotify',
       'Notifiarr',
       'ntfy',
       'Pushover',
       'Telegram',
+      'Webhook',
     ]);
 
     const gotifyCard = Array.from(
@@ -213,12 +240,12 @@ describe('NotificationsComponent', () => {
   it('toasts and keeps the list when the delete request fails', async () => {
     const { component, api, toast, confirm } = setup();
 
-    api.deleteProvider.mockReturnValue(throwError(() => new Error('boom')));
+    api.deleteProvider.mockReturnValue(throwError(() => ({ message: 'Provider is in use' })));
     const pending = component.deleteProvider(TELEGRAM_PROVIDER);
     confirm.accept();
     await pending;
 
-    expect(toast.error).toHaveBeenCalledWith('Failed to delete provider');
+    expect(toast.error).toHaveBeenCalledWith('Provider is in use');
     expect(toast.success).not.toHaveBeenCalled();
     expect(api.getProviders).toHaveBeenCalledTimes(1);
   });
@@ -242,7 +269,7 @@ describe('NotificationsComponent', () => {
     expect(fixture.componentInstance.loadError()).toBe(true);
     expect(fixture.componentInstance.providers()).toEqual([]);
     expect(root(fixture).textContent).toContain('Could not connect to server');
-    expect(toast.error).toHaveBeenCalledWith('Failed to load notification providers');
+    expect(toast.error).toHaveBeenCalledWith('Failed to load notification providers: offline');
 
     api.getProviders.mockReturnValue(of({ providers: [DISCORD_PROVIDER] }));
     (root(fixture).querySelector('app-empty-state button') as HTMLButtonElement).click();

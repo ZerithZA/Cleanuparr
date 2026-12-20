@@ -9,6 +9,11 @@
     <app-input label="Name" placeholder="My Provider" [formField]="modalForm.name"
       hint="A unique name to identify this provider"
       [error]="modalForm.name().errors()[0]?.message" />
+    @if (supportsImages()) {
+      <app-toggle label="Include Images" [formField]="modalForm.includeImages"
+        hint="Attach the movie or series poster when available"
+        helpKey="notifications:includeImages" featureId="notification-include-images" />
+    }
 
     <!-- Discord Fields -->
     @if (modalType() === 'Discord') {
@@ -183,6 +188,54 @@
         helpKey="notifications/gotify:priority" />
     }
 
+    <!-- Webhook Fields -->
+    @if (modalType() === 'Webhook') {
+      <app-input label="URL" placeholder="https://example.com/hook" type="password" [revealable]="false" [formField]="modalForm.webhookTargetUrl"
+        hint="The endpoint that receives the JSON payload. Must be an http or https URL."
+        [error]="modalForm.webhookTargetUrl().errors()[0]?.message"
+        helpKey="notifications/webhook:url" />
+      <app-select label="Method" [options]="webhookMethodOptions" [formField]="modalForm.webhookMethod"
+        hint="The HTTP method used to send the payload."
+        helpKey="notifications/webhook:method" />
+      <app-chip-input label="Headers" placeholder="X-Api-Key: secret" [formField]="modalForm.webhookHeaders"
+        hint="Name: Value. Values are hidden after saving; remove and re-add a header to change it."
+        [error]="modalForm.webhookHeaders().errors()[0]?.message"
+        helpKey="notifications/webhook:headers" />
+      <div class="sample-payload">
+        <h4 class="sample-payload__title">Sample payload</h4>
+        <pre class="sample-payload__code">{{ webhookSamplePayload }}</pre>
+      </div>
+    }
+
+    <!-- Email Fields -->
+    @if (modalType() === 'Email') {
+      <app-input label="Host" placeholder="smtp.example.com" [formField]="modalForm.emailHost"
+        hint="The SMTP server hostname."
+        [error]="modalForm.emailHost().errors()[0]?.message"
+        helpKey="notifications/email:host" />
+      <app-number-input label="Port" [formField]="modalForm.emailPort" [step]="1"
+        hint="The SMTP server port. Typically 587 (STARTTLS), 465 (SSL) or 25 (plain)."
+        [error]="modalForm.emailPort().errors()[0]?.message"
+        helpKey="notifications/email:port" />
+      <app-select label="Encryption" [options]="emailEncryptionOptions" [formField]="modalForm.emailEncryption"
+        hint="Preferred uses TLS when the server offers it. Always requires TLS. Never disables TLS and sends in plain text."
+        helpKey="notifications/email:encryption" />
+      <app-input label="Username" placeholder="Optional" [formField]="modalForm.emailUsername"
+        hint="The SMTP login. Leave empty if the server does not require authentication."
+        helpKey="notifications/email:username" />
+      <app-input label="Password" placeholder="Optional" type="password" [revealable]="false" [formField]="modalForm.emailPassword"
+        hint="The SMTP password or app password."
+        helpKey="notifications/email:password" />
+      <app-input label="From" placeholder="Cleanuparr &lt;cleanuparr@example.com&gt;" [formField]="modalForm.emailFrom"
+        hint="The sender address. Accepts an address or Name &lt;address&gt;."
+        [error]="modalForm.emailFrom().errors()[0]?.message"
+        helpKey="notifications/email:from" />
+      <app-chip-input label="To" placeholder="you@example.com" [formField]="modalForm.emailTo"
+        hint="One or more recipient addresses."
+        [error]="modalForm.emailTo().errors()[0]?.message"
+        helpKey="notifications/email:to" />
+    }
+
     <div class="event-flags">
       <h4 class="event-flags__title">Events</h4>
       <div class="event-flags__grid">
@@ -201,6 +254,9 @@
         <app-toggle label="Download Cleaned" [formField]="modalForm.onDownloadCleaned"
           hint="Notify when a download is cleaned"
           helpKey="notifications:onDownloadCleaned" />
+        <app-toggle label="Download Stopped" [formField]="modalForm.onDownloadStopped"
+          hint="Notify when a download is stopped instead of removed. The torrent stays in the download client and its files stay on disk."
+          helpKey="notifications:onDownloadStopped" />
         <app-toggle label="Category Changed" [formField]="modalForm.onCategoryChanged"
           hint="Notify when a download's category is changed"
           helpKey="notifications:onCategoryChanged" />
@@ -210,6 +266,25 @@
         <app-toggle label="Search Item Grabbed" [formField]="modalForm.onSearchItemGrabbed"
           hint="Notify when a search results in downloads being grabbed"
           helpKey="notifications:onSearchItemGrabbed" />
+        <app-toggle label="Force Imported" [formField]="modalForm.onForceImported"
+          hint="Notify when a blocked download is imported instead of struck"
+          helpKey="notifications:onForceImported"
+          featureId="force-import" />
+        <app-toggle label="Errored Strike" [formField]="modalForm.onErroredStrike"
+          hint="Notify when an errored download strike occurs"
+          helpKey="notifications:onErroredStrike" />
+        <app-toggle label="Seeker Cycle Completed" [formField]="modalForm.onSeekerCycleCompleted"
+          hint="Notify when Seeker has searched every eligible item on an instance once"
+          helpKey="notifications:onSeekerCycleCompleted"
+          featureId="seeker-cycle-notification" />
+        <app-toggle label="Orphaned File Moved" [formField]="modalForm.onOrphanedFileMoved"
+          hint="Notify when an orphaned file or folder is moved to the orphaned directory"
+          helpKey="notifications:onOrphanedFileMoved"
+          featureId="orphaned-files-notifications" />
+        <app-toggle label="Orphaned File Purged" [formField]="modalForm.onOrphanedFilePurged"
+          hint="Notify when an orphaned file or folder is permanently deleted"
+          helpKey="notifications:onOrphanedFilePurged"
+          featureId="orphaned-files-notifications" />
       </div>
     </div>
   </div>

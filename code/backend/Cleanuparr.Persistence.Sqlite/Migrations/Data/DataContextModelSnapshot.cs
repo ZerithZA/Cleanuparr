@@ -113,6 +113,71 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.ToTable("blacklist_sync_configs", (string)null);
                 });
 
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.DownloadCleaner.AmuleSeedingRule", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
+
+                    b.Property<string>("Categories")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("categories");
+
+                    b.Property<bool>("DeleteSourceFiles")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("delete_source_files");
+
+                    b.Property<Guid>("DownloadClientConfigId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("download_client_config_id");
+
+                    b.Property<double>("MaxRatio")
+                        .HasColumnType("REAL")
+                        .HasColumnName("max_ratio");
+
+                    b.Property<double>("MaxSeedTime")
+                        .HasColumnType("REAL")
+                        .HasColumnName("max_seed_time");
+
+                    b.Property<double>("MinSeedTime")
+                        .HasColumnType("REAL")
+                        .HasColumnName("min_seed_time");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("name");
+
+                    b.Property<int>("Priority")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("priority");
+
+                    b.Property<string>("PrivacyType")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("privacy_type");
+
+                    b.Property<string>("TrackerPatterns")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("tracker_patterns");
+
+                    b.HasKey("Id")
+                        .HasName("pk_amule_seeding_rules");
+
+                    b.HasIndex("DownloadClientConfigId")
+                        .HasDatabaseName("ix_amule_seeding_rules_download_client_config_id");
+
+                    b.ToTable("amule_seeding_rules", (string)null);
+                });
+
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.DownloadCleaner.DeadTorrentConfig", b =>
                 {
                     b.Property<Guid>("Id")
@@ -132,6 +197,10 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<bool>("Enabled")
                         .HasColumnType("INTEGER")
                         .HasColumnName("enabled");
+
+                    b.Property<bool>("IgnoreSeeders")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("ignore_seeders");
 
                     b.Property<ushort>("MaxStrikes")
                         .HasColumnType("INTEGER")
@@ -162,6 +231,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
 
                     b.Property<string>("Categories")
                         .IsRequired()
@@ -306,6 +380,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
 
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
+
                     b.Property<string>("Categories")
                         .IsRequired()
                         .HasColumnType("TEXT")
@@ -384,6 +463,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
 
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
+
                     b.Property<string>("Categories")
                         .IsRequired()
                         .HasColumnType("TEXT")
@@ -443,6 +527,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
 
                     b.Property<string>("Categories")
                         .IsRequired()
@@ -517,6 +606,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .ValueGeneratedOnAdd()
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("action");
 
                     b.Property<string>("Categories")
                         .IsRequired()
@@ -650,6 +744,19 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("TEXT")
                         .HasColumnName("host");
 
+                    b.Property<string>("HttpAuthPassword")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("http_auth_password");
+
+                    b.Property<string>("HttpAuthType")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("http_auth_type");
+
+                    b.Property<string>("HttpAuthUsername")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("http_auth_username");
+
                     b.Property<string>("Name")
                         .IsRequired()
                         .HasColumnType("TEXT")
@@ -672,6 +779,10 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<string>("UrlBase")
                         .HasColumnType("TEXT")
                         .HasColumnName("url_base");
+
+                    b.Property<bool>("UseFloodTags")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("use_flood_tags");
 
                     b.Property<string>("Username")
                         .HasColumnType("TEXT")
@@ -706,11 +817,6 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<bool>("DryRun")
                         .HasColumnType("INTEGER")
                         .HasColumnName("dry_run");
-
-                    b.Property<string>("EncryptionKey")
-                        .IsRequired()
-                        .HasColumnType("TEXT")
-                        .HasColumnName("encryption_key");
 
                     b.Property<ushort>("HistoryRetentionDays")
                         .HasColumnType("INTEGER")
@@ -844,6 +950,24 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<bool>("UseAdvancedScheduling")
                         .HasColumnType("INTEGER")
                         .HasColumnName("use_advanced_scheduling");
+
+                    b.ComplexProperty(typeof(Dictionary<string, object>), "Chaptarr", "Cleanuparr.Persistence.Models.Configuration.MalwareBlocker.ContentBlockerConfig.Chaptarr#BlocklistSettings", b1 =>
+                        {
+                            b1.IsRequired();
+
+                            b1.Property<string>("BlocklistPath")
+                                .HasColumnType("TEXT")
+                                .HasColumnName("chaptarr_blocklist_path");
+
+                            b1.Property<string>("BlocklistType")
+                                .IsRequired()
+                                .HasColumnType("TEXT")
+                                .HasColumnName("chaptarr_blocklist_type");
+
+                            b1.Property<bool>("Enabled")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("chaptarr_enabled");
+                        });
 
                     b.ComplexProperty(typeof(Dictionary<string, object>), "LazyLibrarian", "Cleanuparr.Persistence.Models.Configuration.MalwareBlocker.ContentBlockerConfig.LazyLibrarian#BlocklistSettings", b1 =>
                         {
@@ -1064,6 +1188,63 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.ToTable("discord_configs", (string)null);
                 });
 
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.EmailConfig", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<string>("Encryption")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("encryption");
+
+                    b.Property<string>("From")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("from");
+
+                    b.Property<string>("Host")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("host");
+
+                    b.Property<Guid>("NotificationConfigId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("notification_config_id");
+
+                    b.Property<string>("Password")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("password");
+
+                    b.Property<int>("Port")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("port");
+
+                    b.Property<string>("To")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("to");
+
+                    b.Property<string>("Username")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("username");
+
+                    b.HasKey("Id")
+                        .HasName("pk_email_configs");
+
+                    b.HasIndex("NotificationConfigId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_email_configs_notification_config_id");
+
+                    b.ToTable("email_configs", (string)null);
+                });
+
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.GotifyConfig", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1146,6 +1327,10 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("TEXT")
                         .HasColumnName("created_at");
 
+                    b.Property<bool>("IncludeImages")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("include_images");
+
                     b.Property<bool>("IsEnabled")
                         .HasColumnType("INTEGER")
                         .HasColumnName("is_enabled");
@@ -1164,9 +1349,29 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("INTEGER")
                         .HasColumnName("on_download_cleaned");
 
+                    b.Property<bool>("OnDownloadStopped")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_download_stopped");
+
+                    b.Property<bool>("OnErroredStrike")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_errored_strike");
+
                     b.Property<bool>("OnFailedImportStrike")
                         .HasColumnType("INTEGER")
                         .HasColumnName("on_failed_import_strike");
+
+                    b.Property<bool>("OnForceImported")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_force_imported");
+
+                    b.Property<bool>("OnOrphanedFileMoved")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_orphaned_file_moved");
+
+                    b.Property<bool>("OnOrphanedFilePurged")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_orphaned_file_purged");
 
                     b.Property<bool>("OnQueueItemDeleted")
                         .HasColumnType("INTEGER")
@@ -1179,6 +1384,10 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<bool>("OnSearchTriggered")
                         .HasColumnType("INTEGER")
                         .HasColumnName("on_search_triggered");
+
+                    b.Property<bool>("OnSeekerCycleCompleted")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("on_seeker_cycle_completed");
 
                     b.Property<bool>("OnSlowStrike")
                         .HasColumnType("INTEGER")
@@ -1373,6 +1582,43 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.ToTable("telegram_configs", (string)null);
                 });
 
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.WebhookConfig", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<string>("Headers")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("headers");
+
+                    b.Property<string>("Method")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("method");
+
+                    b.Property<Guid>("NotificationConfigId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("notification_config_id");
+
+                    b.Property<string>("Url")
+                        .IsRequired()
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT")
+                        .HasColumnName("url");
+
+                    b.HasKey("Id")
+                        .HasName("pk_webhook_configs");
+
+                    b.HasIndex("NotificationConfigId")
+                        .IsUnique()
+                        .HasDatabaseName("ix_webhook_configs_notification_config_id");
+
+                    b.ToTable("webhook_configs", (string)null);
+                });
+
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.QueueCleaner.QueueCleanerConfig", b =>
                 {
                     b.Property<Guid>("Id")
@@ -1458,6 +1704,27 @@ namespace Cleanuparr.Persistence.Migrations.Data
                                 .HasColumnName("ai_import_timeout_seconds");
                         });
 
+                    b.ComplexProperty(typeof(Dictionary<string, object>), "Errored", "Cleanuparr.Persistence.Models.Configuration.QueueCleaner.QueueCleanerConfig.Errored#ErroredConfig", b1 =>
+                        {
+                            b1.IsRequired();
+
+                            b1.Property<bool>("ChangeCategory")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("errored_change_category");
+
+                            b1.Property<bool>("DeletePrivate")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("errored_delete_private");
+
+                            b1.Property<bool>("IgnorePrivate")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("errored_ignore_private");
+
+                            b1.Property<ushort>("MaxStrikes")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("errored_max_strikes");
+                        });
+
                     b.ComplexProperty(typeof(Dictionary<string, object>), "FailedImport", "Cleanuparr.Persistence.Models.Configuration.QueueCleaner.QueueCleanerConfig.FailedImport#FailedImportConfig", b1 =>
                         {
                             b1.IsRequired();
@@ -1469,6 +1736,14 @@ namespace Cleanuparr.Persistence.Migrations.Data
                             b1.Property<bool>("DeletePrivate")
                                 .HasColumnType("INTEGER")
                                 .HasColumnName("failed_import_delete_private");
+
+                            b1.Property<bool>("ForceImport")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("failed_import_force_import");
+
+                            b1.Property<ushort>("ForceImportMaxTries")
+                                .HasColumnType("INTEGER")
+                                .HasColumnName("failed_import_force_import_max_tries");
 
                             b1.Property<bool>("IgnorePrivate")
                                 .HasColumnType("INTEGER")
@@ -1509,6 +1784,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Property<bool>("ChangeCategory")
                         .HasColumnType("INTEGER")
                         .HasColumnName("change_category");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("content_type");
 
                     b.Property<bool>("DeletePrivateTorrentsFromClient")
                         .HasColumnType("INTEGER")
@@ -1585,6 +1865,11 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("INTEGER")
                         .HasColumnName("change_category");
 
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("content_type");
+
                     b.Property<bool>("DeletePrivateTorrentsFromClient")
                         .HasColumnType("INTEGER")
                         .HasColumnName("delete_private_torrents_from_client");
@@ -1651,6 +1936,18 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("INTEGER")
                         .HasColumnName("proactive_search_enabled");
 
+                    b.Property<bool>("QuietHoursEnabled")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("quiet_hours_enabled");
+
+                    b.Property<TimeOnly>("QuietHoursEnd")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("quiet_hours_end");
+
+                    b.Property<TimeOnly>("QuietHoursStart")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("quiet_hours_start");
+
                     b.Property<bool>("SearchEnabled")
                         .HasColumnType("INTEGER")
                         .HasColumnName("search_enabled");
@@ -1697,6 +1994,15 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("INTEGER")
                         .HasColumnName("enabled");
 
+                    b.Property<bool>("IgnoreStruckDownloads")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("ignore_struck_downloads");
+
+                    b.PrimitiveCollection<string>("IncludeTags")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("include_tags");
+
                     b.Property<string>("LastProcessedAt")
                         .HasColumnType("TEXT")
                         .HasColumnName("last_processed_at");
@@ -1709,14 +2015,32 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasColumnType("INTEGER")
                         .HasColumnName("monitored_only");
 
+                    b.Property<string>("RadarrReleaseGate")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("radarr_release_gate");
+
+                    b.Property<int>("RecentGrabWindowHours")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("recent_grab_window_hours");
+
+                    b.Property<int>("RestMaxDays")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("rest_max_days");
+
+                    b.Property<bool>("RestUnitsEnabled")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("rest_units_enabled");
+
                     b.PrimitiveCollection<string>("SkipTags")
                         .IsRequired()
                         .HasColumnType("TEXT")
                         .HasColumnName("skip_tags");
 
-                    b.Property<int>("TotalEligibleItems")
-                        .HasColumnType("INTEGER")
-                        .HasColumnName("total_eligible_items");
+                    b.Property<string>("SonarrSearchMode")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("sonarr_search_mode");
 
                     b.Property<bool>("UseCustomFormatScore")
                         .HasColumnType("INTEGER")
@@ -1778,6 +2102,18 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .HasConstraintName("fk_arr_instances_arr_configs_arr_config_id");
 
                     b.Navigation("ArrConfig");
+                });
+
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.DownloadCleaner.AmuleSeedingRule", b =>
+                {
+                    b.HasOne("Cleanuparr.Persistence.Models.Configuration.DownloadClientConfig", "DownloadClientConfig")
+                        .WithMany()
+                        .HasForeignKey("DownloadClientConfigId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_amule_seeding_rules_download_clients_download_client_config_id");
+
+                    b.Navigation("DownloadClientConfig");
                 });
 
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.DownloadCleaner.DeadTorrentConfig", b =>
@@ -1900,6 +2236,18 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Navigation("NotificationConfig");
                 });
 
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.EmailConfig", b =>
+                {
+                    b.HasOne("Cleanuparr.Persistence.Models.Configuration.Notification.NotificationConfig", "NotificationConfig")
+                        .WithOne("EmailConfiguration")
+                        .HasForeignKey("Cleanuparr.Persistence.Models.Configuration.Notification.EmailConfig", "NotificationConfigId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_email_configs_notification_configs_notification_config_id");
+
+                    b.Navigation("NotificationConfig");
+                });
+
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.GotifyConfig", b =>
                 {
                     b.HasOne("Cleanuparr.Persistence.Models.Configuration.Notification.NotificationConfig", "NotificationConfig")
@@ -1956,6 +2304,18 @@ namespace Cleanuparr.Persistence.Migrations.Data
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired()
                         .HasConstraintName("fk_telegram_configs_notification_configs_notification_config_id");
+
+                    b.Navigation("NotificationConfig");
+                });
+
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.Notification.WebhookConfig", b =>
+                {
+                    b.HasOne("Cleanuparr.Persistence.Models.Configuration.Notification.NotificationConfig", "NotificationConfig")
+                        .WithOne("WebhookConfiguration")
+                        .HasForeignKey("Cleanuparr.Persistence.Models.Configuration.Notification.WebhookConfig", "NotificationConfigId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired()
+                        .HasConstraintName("fk_webhook_configs_notification_configs_notification_config_id");
 
                     b.Navigation("NotificationConfig");
                 });
@@ -2019,6 +2379,8 @@ namespace Cleanuparr.Persistence.Migrations.Data
 
                     b.Navigation("DiscordConfiguration");
 
+                    b.Navigation("EmailConfiguration");
+
                     b.Navigation("GotifyConfiguration");
 
                     b.Navigation("NotifiarrConfiguration");
@@ -2028,6 +2390,8 @@ namespace Cleanuparr.Persistence.Migrations.Data
                     b.Navigation("PushoverConfiguration");
 
                     b.Navigation("TelegramConfiguration");
+
+                    b.Navigation("WebhookConfiguration");
                 });
 
             modelBuilder.Entity("Cleanuparr.Persistence.Models.Configuration.QueueCleaner.QueueCleanerConfig", b =>

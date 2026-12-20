@@ -6,25 +6,19 @@ import {
   type SelectOption,
 } from '@ui';
 import { NotificationApi } from '@core/api/notification.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
-import {
-  NotificationProviderDto,
-  CreateDiscordProviderRequest,
-  CreateTelegramProviderRequest,
-  CreateNotifiarrProviderRequest,
-  CreateAppriseProviderRequest,
-  CreateNtfyProviderRequest,
-  CreatePushoverProviderRequest,
-  CreateGotifyProviderRequest,
-  AppriseCliStatus,
-} from '@shared/models/notification-provider.model';
+import { NotificationProviderDto, AppriseCliStatus } from '@shared/models/notification-provider.model';
 import {
   NotificationProviderType,
   AppriseMode,
   NtfyAuthenticationType,
   NtfyPriority,
   PushoverPriority,
+  WebhookMethod,
+  EmailEncryption,
 } from '@shared/models/enums';
+import { NOTIFICATION_PROVIDER_DESCRIPTORS, NotificationProviderFormModel } from '@shared/utils/notification-provider.descriptors';
 
 interface ProviderConfiguration {
   webhookUrl?: string;
@@ -55,67 +49,20 @@ interface ProviderConfiguration {
   retry?: number;
   expire?: number;
   applicationToken?: string;
+  method?: WebhookMethod;
+  headers?: string[];
+  host?: string;
+  port?: number;
+  encryption?: EmailEncryption;
+  from?: string;
+  to?: string[];
 }
 
-interface NotificationModalModel {
-  name: string;
-  enabled: boolean;
-  // Discord
-  webhookUrl: string;
-  username: string;
-  avatarUrl: string;
-  // Telegram
-  botToken: string;
-  chatId: string;
-  topicId: string;
-  sendSilently: boolean;
-  // Notifiarr
-  apiKey: string;
-  channelId: string;
-  // Apprise
-  appriseMode: AppriseMode;
-  appriseUrl: string;
-  appriseKey: string;
-  appriseTags: string;
-  appriseServiceUrls: string[];
-  // Ntfy
-  ntfyServerUrl: string;
-  ntfyTopics: string[];
-  ntfyAuthType: NtfyAuthenticationType;
-  ntfyUsername: string;
-  ntfyPassword: string;
-  ntfyAccessToken: string;
-  ntfyPriority: NtfyPriority;
-  ntfyTags: string[];
-  // Gotify
-  gotifyServerUrl: string;
-  gotifyApplicationToken: string;
-  gotifyPriority: string;
-  // Pushover
-  pushoverApiToken: string;
-  pushoverUserKey: string;
-  pushoverDevices: string[];
-  pushoverPriority: PushoverPriority;
-  pushoverRetry: number | null;
-  pushoverExpire: number | null;
-  pushoverSound: string;
-  pushoverCustomSound: string;
-  pushoverTags: string[];
-  // Events
-  onFailedImportStrike: boolean;
-  onStalledStrike: boolean;
-  onSlowStrike: boolean;
-  onQueueItemDeleted: boolean;
-  onDownloadCleaned: boolean;
-  onCategoryChanged: boolean;
-  onSearchTriggered: boolean;
-  onSearchItemGrabbed: boolean;
-}
-
-function createDefaultModalModel(): NotificationModalModel {
+function createDefaultModalModel(): NotificationProviderFormModel {
   return {
     name: '',
     enabled: true,
+    includeImages: true,
     webhookUrl: '', username: '', avatarUrl: '',
     botToken: '', chatId: '', topicId: '', sendSilently: false,
     apiKey: '', channelId: '',
@@ -123,16 +70,17 @@ function createDefaultModalModel(): NotificationModalModel {
     ntfyServerUrl: 'https://ntfy.sh', ntfyTopics: [], ntfyAuthType: NtfyAuthenticationType.None,
     ntfyUsername: '', ntfyPassword: '', ntfyAccessToken: '', ntfyPriority: NtfyPriority.Default, ntfyTags: [],
     gotifyServerUrl: '', gotifyApplicationToken: '', gotifyPriority: '5',
+    webhookTargetUrl: '', webhookMethod: WebhookMethod.Post, webhookHeaders: [],
+    emailHost: '', emailPort: 587, emailEncryption: EmailEncryption.Preferred, emailUsername: '', emailPassword: '', emailFrom: '', emailTo: [],
     pushoverApiToken: '', pushoverUserKey: '', pushoverDevices: [], pushoverPriority: PushoverPriority.Normal,
     pushoverRetry: 30, pushoverExpire: 3600, pushoverSound: '', pushoverCustomSound: '', pushoverTags: [],
-    onFailedImportStrike: true, onStalledStrike: true, onSlowStrike: true, onQueueItemDeleted: true,
-    onDownloadCleaned: true, onCategoryChanged: false, onSearchTriggered: false, onSearchItemGrabbed: false,
+    onFailedImportStrike: false, onStalledStrike: false, onSlowStrike: false, onQueueItemDeleted: false,
+    onDownloadCleaned: false, onDownloadStopped: false, onCategoryChanged: false, onSearchTriggered: false, onSearchItemGrabbed: false, onForceImported: false,
+    onErroredStrike: false,
+    onSeekerCycleCompleted: false,
+    onOrphanedFileMoved: false,
+    onOrphanedFilePurged: false,
   };
-}
-
-function parseGotifyPriority(value: string): number {
-  const priority = Number.parseInt(value, 10);
-  return Number.isNaN(priority) ? 5 : priority;
 }
 
 const APPRISE_MODE_OPTIONS: SelectOption[] = [
@@ -167,6 +115,38 @@ const GOTIFY_PRIORITY_OPTIONS: SelectOption[] = [
   { label: '9', value: '9' },
   { label: '10', value: '10' },
 ];
+
+const WEBHOOK_METHOD_OPTIONS: SelectOption[] = [
+  { label: 'POST', value: WebhookMethod.Post },
+  { label: 'PUT', value: WebhookMethod.Put },
+];
+
+const EMAIL_ENCRYPTION_OPTIONS: SelectOption[] = [
+  { label: 'Preferred', value: EmailEncryption.Preferred },
+  { label: 'Always', value: EmailEncryption.Always },
+  { label: 'Never', value: EmailEncryption.Never },
+];
+
+// Accepts "addr" or "Name <addr>".
+const EMAIL_ADDRESS_PATTERN = /^(?:[^@\s<>]+@[^@\s<>]+|[^<>]*<[^@\s<>]+@[^@\s<>]+>)$/;
+
+const WEBHOOK_HEADER_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\s*:/;
+
+const WEBHOOK_SAMPLE_PAYLOAD = JSON.stringify({
+  eventType: 'queueItemDeleted',
+  title: 'Deleting item from queue with reason: Stalled',
+  description: 'Some.Show.S01E02.1080p.WEB-DL',
+  severity: 'important',
+  data: {
+    reason: 'Stalled',
+    removedFromClient: 'True',
+    hash: 'c9e15763f722f23e98a29decdfae341b98d53056',
+    instanceType: 'Sonarr',
+    url: 'http://localhost:8989',
+  },
+  image: null,
+  timestamp: '2026-10-28T12:00:00+00:00',
+}, null, 2);
 
 const PUSHOVER_PRIORITY_OPTIONS: SelectOption[] = [
   { label: 'Lowest', value: PushoverPriority.Lowest },
@@ -232,78 +212,85 @@ export class NotificationProviderModalComponent {
   readonly appriseCliStatus = signal<AppriseCliStatus | null>(null);
   private appriseCliChecked = false;
 
-  readonly modalModel = signal<NotificationModalModel>(createDefaultModalModel());
+  readonly modalModel = signal<NotificationProviderFormModel>(createDefaultModalModel());
+  readonly supportsImages = computed(() => NOTIFICATION_PROVIDER_DESCRIPTORS[this.modalType()].supportsImages);
 
   /** JSON snapshot of the model as loaded when the modal opened, for dirty tracking. */
   private readonly openSnapshot = signal('');
   readonly hasPendingChanges = computed(() =>
     this.visible() && JSON.stringify(this.modalModel()) !== this.openSnapshot());
 
+  /** A required-field validator body driven by the active provider's descriptor. */
+  private requiredError(field: keyof NotificationProviderFormModel, message: string) {
+    return () => {
+      const m = this.modalModel();
+      if (!NOTIFICATION_PROVIDER_DESCRIPTORS[this.modalType()].requiredFields(m).includes(field)) {
+        return undefined;
+      }
+      const value = m[field];
+      const empty = Array.isArray(value) ? value.length === 0 : !String(value ?? '').trim();
+      return empty ? { kind: 'required', message } : undefined;
+    };
+  }
+
   readonly modalForm = form(this.modalModel, (p) => {
     validate(p.name, () =>
       !this.modalModel().name.trim() ? { kind: 'required', message: 'Name is required' } : undefined);
 
-    // Discord
-    validate(p.webhookUrl, () =>
-      this.modalType() === NotificationProviderType.Discord && !this.modalModel().webhookUrl.trim()
-        ? { kind: 'required', message: 'Webhook URL is required' } : undefined);
+    validate(p.webhookUrl, this.requiredError('webhookUrl', 'Webhook URL is required'));
+    validate(p.botToken, this.requiredError('botToken', 'Bot token is required'));
+    validate(p.chatId, this.requiredError('chatId', 'Chat ID is required'));
+    validate(p.apiKey, this.requiredError('apiKey', 'API key is required'));
+    validate(p.appriseUrl, this.requiredError('appriseUrl', 'Server URL is required'));
+    validate(p.appriseKey, this.requiredError('appriseKey', 'Config key is required'));
+    validate(p.ntfyServerUrl, this.requiredError('ntfyServerUrl', 'Server URL is required'));
+    validate(p.ntfyTopics, this.requiredError('ntfyTopics', 'At least one topic is required'));
+    validate(p.ntfyUsername, this.requiredError('ntfyUsername', 'Username is required'));
+    validate(p.ntfyPassword, this.requiredError('ntfyPassword', 'Password is required'));
+    validate(p.ntfyAccessToken, this.requiredError('ntfyAccessToken', 'Access token is required'));
+    validate(p.pushoverApiToken, this.requiredError('pushoverApiToken', 'API token is required'));
+    validate(p.pushoverUserKey, this.requiredError('pushoverUserKey', 'User key is required'));
+    validate(p.gotifyServerUrl, this.requiredError('gotifyServerUrl', 'Server URL is required'));
+    validate(p.gotifyApplicationToken, this.requiredError('gotifyApplicationToken', 'Application token is required'));
+    validate(p.webhookTargetUrl, this.requiredError('webhookTargetUrl', 'URL is required'));
+    validate(p.emailHost, this.requiredError('emailHost', 'Host is required'));
+    validate(p.emailFrom, this.requiredError('emailFrom', 'From is required'));
+    validate(p.emailTo, this.requiredError('emailTo', 'At least one recipient is required'));
 
-    // Telegram
-    validate(p.botToken, () =>
-      this.modalType() === NotificationProviderType.Telegram && !this.modalModel().botToken.trim()
-        ? { kind: 'required', message: 'Bot token is required' } : undefined);
-    validate(p.chatId, () =>
-      this.modalType() === NotificationProviderType.Telegram && !this.modalModel().chatId.trim()
-        ? { kind: 'required', message: 'Chat ID is required' } : undefined);
+    validate(p.emailPort, () => {
+      if (this.modalType() !== NotificationProviderType.Email) {
+        return undefined;
+      }
+      const port = this.modalModel().emailPort;
+      if (port == null || port < 1) {
+        return { kind: 'min', message: 'Minimum port is 1' };
+      }
+      return port > 65535 ? { kind: 'max', message: 'Maximum port is 65535' } : undefined;
+    });
 
-    // Notifiarr
-    validate(p.apiKey, () =>
-      this.modalType() === NotificationProviderType.Notifiarr && !this.modalModel().apiKey.trim()
-        ? { kind: 'required', message: 'API key is required' } : undefined);
+    validate(p.emailFrom, () => {
+      const from = this.modalModel().emailFrom.trim();
+      return this.modalType() === NotificationProviderType.Email && from !== '' && !EMAIL_ADDRESS_PATTERN.test(from)
+        ? { kind: 'pattern', message: 'Enter a valid email address' } : undefined;
+    });
 
-    // Apprise
-    validate(p.appriseUrl, () =>
-      this.modalType() === NotificationProviderType.Apprise && this.modalModel().appriseMode === AppriseMode.Api && !this.modalModel().appriseUrl.trim()
-        ? { kind: 'required', message: 'Server URL is required' } : undefined);
-    validate(p.appriseKey, () =>
-      this.modalType() === NotificationProviderType.Apprise && this.modalModel().appriseMode === AppriseMode.Api && !this.modalModel().appriseKey.trim()
-        ? { kind: 'required', message: 'Config key is required' } : undefined);
+    validate(p.emailTo, () =>
+      this.modalType() === NotificationProviderType.Email
+        && this.modalModel().emailTo.some((a) => !EMAIL_ADDRESS_PATTERN.test(a.trim()))
+        ? { kind: 'pattern', message: 'Each recipient must be a valid email address' } : undefined);
+
+    validate(p.webhookHeaders, () =>
+      this.modalType() === NotificationProviderType.Webhook
+        && this.modalModel().webhookHeaders.some((h) => !WEBHOOK_HEADER_PATTERN.test(h))
+        ? { kind: 'pattern', message: 'Each header must use the format Name: Value' } : undefined);
+
+    // Apprise: CLI mode needs at least one service URL instead of a server URL + config key.
     validate(p.appriseServiceUrls, () =>
       this.modalType() === NotificationProviderType.Apprise && this.modalModel().appriseMode === AppriseMode.Cli && this.modalModel().appriseServiceUrls.length === 0
         ? { kind: 'required', message: 'At least one service URL is required' } : undefined);
 
-    // Ntfy
-    validate(p.ntfyServerUrl, () =>
-      this.modalType() === NotificationProviderType.Ntfy && !this.modalModel().ntfyServerUrl.trim()
-        ? { kind: 'required', message: 'Server URL is required' } : undefined);
-    validate(p.ntfyTopics, () =>
-      this.modalType() === NotificationProviderType.Ntfy && this.modalModel().ntfyTopics.length === 0
-        ? { kind: 'required', message: 'At least one topic is required' } : undefined);
-    validate(p.ntfyUsername, () =>
-      this.modalType() === NotificationProviderType.Ntfy
-        && this.modalModel().ntfyAuthType === NtfyAuthenticationType.BasicAuth
-        && !this.modalModel().ntfyUsername.trim()
-        ? { kind: 'required', message: 'Username is required' } : undefined);
-    validate(p.ntfyPassword, () =>
-      this.modalType() === NotificationProviderType.Ntfy
-        && this.modalModel().ntfyAuthType === NtfyAuthenticationType.BasicAuth
-        && !this.modalModel().ntfyPassword.trim()
-        ? { kind: 'required', message: 'Password is required' } : undefined);
-    validate(p.ntfyAccessToken, () =>
-      this.modalType() === NotificationProviderType.Ntfy
-        && this.modalModel().ntfyAuthType === NtfyAuthenticationType.AccessToken
-        && !this.modalModel().ntfyAccessToken.trim()
-        ? { kind: 'required', message: 'Access token is required' } : undefined);
-
-    // Pushover
-    validate(p.pushoverApiToken, () =>
-      this.modalType() === NotificationProviderType.Pushover && !this.modalModel().pushoverApiToken.trim()
-        ? { kind: 'required', message: 'API token is required' } : undefined);
-    validate(p.pushoverUserKey, () =>
-      this.modalType() === NotificationProviderType.Pushover && !this.modalModel().pushoverUserKey.trim()
-        ? { kind: 'required', message: 'User key is required' } : undefined);
-    // Retry/expire only apply to Emergency priority; skip otherwise so stale
-    // values from a hidden field can't keep the modal Save disabled.
+    // Pushover: retry/expire only apply (and are only bounded) at Emergency priority; skip
+    // otherwise so stale values from a hidden field can't keep the modal Save disabled.
     validate(p.pushoverRetry, () => {
       if (this.modalType() !== NotificationProviderType.Pushover
         || this.modalModel().pushoverPriority !== PushoverPriority.Emergency) {
@@ -322,18 +309,13 @@ export class NotificationProviderModalComponent {
       if (expire > 10800) return { kind: 'max', message: 'Maximum 10800 seconds' };
       return undefined;
     });
-
-    // Gotify
-    validate(p.gotifyServerUrl, () =>
-      this.modalType() === NotificationProviderType.Gotify && !this.modalModel().gotifyServerUrl.trim()
-        ? { kind: 'required', message: 'Server URL is required' } : undefined);
-    validate(p.gotifyApplicationToken, () =>
-      this.modalType() === NotificationProviderType.Gotify && !this.modalModel().gotifyApplicationToken.trim()
-        ? { kind: 'required', message: 'Application token is required' } : undefined);
   });
 
   // Options (exposed for template)
   readonly gotifyPriorityOptions = GOTIFY_PRIORITY_OPTIONS;
+  readonly webhookMethodOptions = WEBHOOK_METHOD_OPTIONS;
+  readonly webhookSamplePayload = WEBHOOK_SAMPLE_PAYLOAD;
+  readonly emailEncryptionOptions = EMAIL_ENCRYPTION_OPTIONS;
   readonly appriseOptions = APPRISE_MODE_OPTIONS;
   readonly ntfyAuthOptions = NTFY_AUTH_OPTIONS;
   readonly ntfyPriorityOptions = NTFY_PRIORITY_OPTIONS;
@@ -386,11 +368,12 @@ export class NotificationProviderModalComponent {
     });
   }
 
-  private buildModelFromProvider(provider: NotificationProviderDto): NotificationModalModel {
+  private buildModelFromProvider(provider: NotificationProviderDto): NotificationProviderFormModel {
     const config = provider.configuration as ProviderConfiguration;
     const model = createDefaultModalModel();
     model.name = provider.name;
     model.enabled = provider.isEnabled;
+    model.includeImages = provider.includeImages;
 
     switch (provider.type) {
       case NotificationProviderType.Discord:
@@ -445,6 +428,20 @@ export class NotificationProviderModalComponent {
         model.gotifyApplicationToken = config.applicationToken ?? '';
         model.gotifyPriority = String(config.priority ?? 5);
         break;
+      case NotificationProviderType.Webhook:
+        model.webhookTargetUrl = config.url ?? '';
+        model.webhookMethod = config.method ?? WebhookMethod.Post;
+        model.webhookHeaders = config.headers ?? [];
+        break;
+      case NotificationProviderType.Email:
+        model.emailHost = config.host ?? '';
+        model.emailPort = config.port ?? 587;
+        model.emailEncryption = config.encryption ?? EmailEncryption.Preferred;
+        model.emailUsername = config.username ?? '';
+        model.emailPassword = config.password ?? '';
+        model.emailFrom = config.from ?? '';
+        model.emailTo = config.to ?? [];
+        break;
     }
 
     model.onFailedImportStrike = provider.events.onFailedImportStrike;
@@ -452,249 +449,39 @@ export class NotificationProviderModalComponent {
     model.onSlowStrike = provider.events.onSlowStrike;
     model.onQueueItemDeleted = provider.events.onQueueItemDeleted;
     model.onDownloadCleaned = provider.events.onDownloadCleaned;
+    model.onDownloadStopped = provider.events.onDownloadStopped;
     model.onCategoryChanged = provider.events.onCategoryChanged;
     model.onSearchTriggered = provider.events.onSearchTriggered;
     model.onSearchItemGrabbed = provider.events.onSearchItemGrabbed;
+    model.onForceImported = provider.events.onForceImported;
+    model.onErroredStrike = provider.events.onErroredStrike;
+    model.onSeekerCycleCompleted = provider.events.onSeekerCycleCompleted;
+    model.onOrphanedFileMoved = provider.events.onOrphanedFileMoved;
+    model.onOrphanedFilePurged = provider.events.onOrphanedFilePurged;
 
     return model;
   }
 
-  private getEventFlags() {
-    const m = this.modalModel();
-    return {
-      onFailedImportStrike: m.onFailedImportStrike,
-      onStalledStrike: m.onStalledStrike,
-      onSlowStrike: m.onSlowStrike,
-      onQueueItemDeleted: m.onQueueItemDeleted,
-      onDownloadCleaned: m.onDownloadCleaned,
-      onCategoryChanged: m.onCategoryChanged,
-      onSearchTriggered: m.onSearchTriggered,
-      onSearchItemGrabbed: m.onSearchItemGrabbed,
-    };
-  }
-
   testNotification(): void {
-    const type = this.modalType();
-    const m = this.modalModel();
-    this.testing.set(true);
+    const descriptor = NOTIFICATION_PROVIDER_DESCRIPTORS[this.modalType()];
     const providerId = this.editingProvider()?.id;
-
-    switch (type) {
-      case NotificationProviderType.Discord:
-        this.api.testDiscord({
-          webhookUrl: m.webhookUrl,
-          username: m.username || undefined,
-          avatarUrl: m.avatarUrl || undefined,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      case NotificationProviderType.Telegram:
-        this.api.testTelegram({
-          botToken: m.botToken,
-          chatId: m.chatId,
-          topicId: m.topicId || undefined,
-          sendSilently: m.sendSilently,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      case NotificationProviderType.Notifiarr:
-        this.api.testNotifiarr({
-          apiKey: m.apiKey,
-          channelId: m.channelId,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      case NotificationProviderType.Apprise:
-        this.api.testApprise({
-          mode: m.appriseMode,
-          url: m.appriseUrl || undefined,
-          key: m.appriseKey || undefined,
-          tags: m.appriseTags || undefined,
-          serviceUrls: m.appriseServiceUrls.join('\n') || undefined,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      case NotificationProviderType.Ntfy:
-        this.api.testNtfy({
-          serverUrl: m.ntfyServerUrl,
-          topics: m.ntfyTopics,
-          authenticationType: m.ntfyAuthType,
-          username: m.ntfyUsername || undefined,
-          password: m.ntfyPassword || undefined,
-          accessToken: m.ntfyAccessToken || undefined,
-          priority: m.ntfyPriority,
-          tags: m.ntfyTags.length > 0 ? m.ntfyTags : undefined,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      case NotificationProviderType.Pushover: {
-        const sound = m.pushoverSound;
-        this.api.testPushover({
-          apiToken: m.pushoverApiToken,
-          userKey: m.pushoverUserKey,
-          devices: m.pushoverDevices.length > 0 ? m.pushoverDevices : undefined,
-          priority: m.pushoverPriority,
-          sound: sound === '__custom__' ? m.pushoverCustomSound : (sound || undefined),
-          retry: m.pushoverPriority === PushoverPriority.Emergency ? (m.pushoverRetry ?? 30) : undefined,
-          expire: m.pushoverPriority === PushoverPriority.Emergency ? (m.pushoverExpire ?? 3600) : undefined,
-          tags: m.pushoverTags.length > 0 ? m.pushoverTags : undefined,
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      }
-      case NotificationProviderType.Gotify:
-        this.api.testGotify({
-          serverUrl: m.gotifyServerUrl,
-          applicationToken: m.gotifyApplicationToken,
-          priority: parseGotifyPriority(m.gotifyPriority),
-          providerId,
-        }).subscribe({
-          next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
-          error: () => { this.toast.error('Test failed'); this.testing.set(false); },
-        });
-        break;
-      default:
-        this.toast.error('Test failed');
-        this.testing.set(false);
-        break;
-    }
+    this.testing.set(true);
+    this.api.test(descriptor, descriptor.buildTestRequest(this.modalModel(), providerId)).subscribe({
+      next: (r) => { this.toast.success(r.message || 'Test sent'); this.testing.set(false); },
+      error: (err: ApiError) => { this.toast.error(err.message); this.testing.set(false); },
+    });
   }
 
   saveProvider(): void {
     if (this.modalForm().invalid()) return;
-    const type = this.modalType();
-    const m = this.modalModel();
+    const descriptor = NOTIFICATION_PROVIDER_DESCRIPTORS[this.modalType()];
     const editing = this.editingProvider();
+    const request = descriptor.buildRequest(this.modalModel());
     this.saving.set(true);
-    const eventFlags = this.getEventFlags();
-
-    switch (type) {
-      case NotificationProviderType.Discord: {
-        const request: CreateDiscordProviderRequest = {
-          name: m.name,
-          webhookUrl: m.webhookUrl,
-          username: m.username || undefined,
-          avatarUrl: m.avatarUrl || undefined,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateDiscord(editing.id, request) : this.api.createDiscord(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Telegram: {
-        const request: CreateTelegramProviderRequest = {
-          name: m.name,
-          botToken: m.botToken,
-          chatId: m.chatId,
-          topicId: m.topicId || undefined,
-          sendSilently: m.sendSilently,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateTelegram(editing.id, request) : this.api.createTelegram(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Notifiarr: {
-        const request: CreateNotifiarrProviderRequest = {
-          name: m.name,
-          apiKey: m.apiKey,
-          channelId: m.channelId,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateNotifiarr(editing.id, request) : this.api.createNotifiarr(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Apprise: {
-        const request: CreateAppriseProviderRequest = {
-          name: m.name,
-          mode: m.appriseMode,
-          url: m.appriseUrl || undefined,
-          key: m.appriseKey || undefined,
-          tags: m.appriseTags || undefined,
-          serviceUrls: m.appriseServiceUrls.join('\n') || undefined,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateApprise(editing.id, request) : this.api.createApprise(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Ntfy: {
-        const request: CreateNtfyProviderRequest = {
-          name: m.name,
-          serverUrl: m.ntfyServerUrl,
-          topics: m.ntfyTopics,
-          authenticationType: m.ntfyAuthType,
-          username: m.ntfyUsername || undefined,
-          password: m.ntfyPassword || undefined,
-          accessToken: m.ntfyAccessToken || undefined,
-          priority: m.ntfyPriority,
-          tags: m.ntfyTags.length > 0 ? m.ntfyTags : undefined,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateNtfy(editing.id, request) : this.api.createNtfy(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Pushover: {
-        const sound = m.pushoverSound;
-        const request: CreatePushoverProviderRequest = {
-          name: m.name,
-          apiToken: m.pushoverApiToken,
-          userKey: m.pushoverUserKey,
-          devices: m.pushoverDevices.length > 0 ? m.pushoverDevices : undefined,
-          priority: m.pushoverPriority,
-          sound: sound === '__custom__' ? m.pushoverCustomSound : (sound || undefined),
-          retry: m.pushoverPriority === PushoverPriority.Emergency ? (m.pushoverRetry ?? 30) : undefined,
-          expire: m.pushoverPriority === PushoverPriority.Emergency ? (m.pushoverExpire ?? 3600) : undefined,
-          tags: m.pushoverTags.length > 0 ? m.pushoverTags : undefined,
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updatePushover(editing.id, request) : this.api.createPushover(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      case NotificationProviderType.Gotify: {
-        const request: CreateGotifyProviderRequest = {
-          name: m.name,
-          serverUrl: m.gotifyServerUrl,
-          applicationToken: m.gotifyApplicationToken,
-          priority: parseGotifyPriority(m.gotifyPriority),
-          isEnabled: m.enabled,
-          ...eventFlags,
-        };
-        const obs = editing ? this.api.updateGotify(editing.id, request) : this.api.createGotify(request);
-        obs.subscribe({ next: () => this.onSaveSuccess(editing), error: () => this.onSaveError() });
-        break;
-      }
-      default:
-        this.onSaveError();
-        break;
-    }
+    const obs = editing
+      ? this.api.update(descriptor, editing.id, request)
+      : this.api.create(descriptor, request);
+    obs.subscribe({ next: () => this.onSaveSuccess(editing), error: (err: ApiError) => this.onSaveError(err.message) });
   }
 
   private onSaveSuccess(editing: NotificationProviderDto | null): void {
@@ -704,8 +491,8 @@ export class NotificationProviderModalComponent {
     this.saved.emit();
   }
 
-  private onSaveError(): void {
-    this.toast.error('Failed to save provider');
+  private onSaveError(message: string): void {
+    this.toast.error(message);
     this.saving.set(false);
   }
 }

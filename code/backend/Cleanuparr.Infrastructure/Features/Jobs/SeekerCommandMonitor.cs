@@ -29,6 +29,11 @@ public class SeekerCommandMonitor : BackgroundService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly TimeProvider _timeProvider;
 
+    /// <summary>
+    /// Trackers whose completed command matched nothing in the queue on one pass.
+    /// </summary>
+    private readonly HashSet<Guid> _emptyQueueRechecks = [];
+
     public SeekerCommandMonitor(
         ILogger<SeekerCommandMonitor> logger,
         IServiceScopeFactory scopeFactory,
@@ -69,7 +74,7 @@ public class SeekerCommandMonitor : BackgroundService
         var dataContext = scope.ServiceProvider.GetRequiredService<DataContext>();
         var eventsContext = scope.ServiceProvider.GetRequiredService<EventsContext>();
         var arrClientFactory = scope.ServiceProvider.GetRequiredService<IArrClientFactory>();
-        var queueIterator = scope.ServiceProvider.GetRequiredService<IArrQueueIterator>();
+        var queueReader = scope.ServiceProvider.GetRequiredService<IArrQueueReader>();
         var eventPublisher = scope.ServiceProvider.GetRequiredService<IEventPublisher>();
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
@@ -139,24 +144,29 @@ public class SeekerCommandMonitor : BackgroundService
         await eventsContext.SaveChangesAsync(stoppingToken);
 
         Dictionary<Guid, IReadOnlyList<QueueRecord>> queueSnapshots = await BuildQueueSnapshotsAsync(
-            trackers, instancesById, arrClientFactory, queueIterator);
+            trackers, instancesById, arrClientFactory, queueReader);
 
         foreach (SeekerCommandTracker tracker in trackers.Where(t => IsTerminal(t.Status)))
         {
             didWork = true;
+            bool recheckPending = _emptyQueueRechecks.Contains(tracker.Id);
 
-            if (await TryPublishOutcomeAsync(tracker, instancesById, queueSnapshots, eventPublisher))
+            if (await TryPublishOutcomeAsync(tracker, instancesById, queueSnapshots, eventPublisher, eventsContext))
             {
                 eventsContext.SeekerCommandTrackers.Remove(tracker);
+                _emptyQueueRechecks.Remove(tracker.Id);
                 continue;
             }
 
-            if (now - tracker.CreatedAt > AbandonAfter)
+            bool deferredThisPass = !recheckPending && _emptyQueueRechecks.Contains(tracker.Id);
+
+            if (now - tracker.CreatedAt > AbandonAfter && !deferredThisPass)
             {
                 _logger.LogWarning(
                     "Abandoning search command {CommandId} for '{Title}' after repeated publish failures (event {EventId})",
                     tracker.CommandId, tracker.ItemTitle, tracker.EventId);
                 eventsContext.SeekerCommandTrackers.Remove(tracker);
+                _emptyQueueRechecks.Remove(tracker.Id);
             }
         }
 
@@ -198,7 +208,7 @@ public class SeekerCommandMonitor : BackgroundService
                 continue;
             }
 
-            MarkForgottenCommandAsCompleted(tracker, arrInstance);
+            await PollSingleCommandAsync(arrClient, arrInstance, tracker, eventPublisher);
         }
     }
 
@@ -277,7 +287,7 @@ public class SeekerCommandMonitor : BackgroundService
         List<SeekerCommandTracker> trackers,
         Dictionary<Guid, ArrInstance> instancesById,
         IArrClientFactory arrClientFactory,
-        IArrQueueIterator queueIterator)
+        IArrQueueReader queueReader)
     {
         Dictionary<Guid, IReadOnlyList<QueueRecord>> snapshots = [];
 
@@ -291,17 +301,12 @@ public class SeekerCommandMonitor : BackgroundService
         foreach (Guid instanceId in instanceIds)
         {
             ArrInstance arrInstance = instancesById[instanceId];
-            List<QueueRecord> records = [];
 
             try
             {
                 IArrClient arrClient = arrClientFactory.GetClient(arrInstance.ArrConfig.Type, arrInstance.Version);
 
-                await queueIterator.Iterate(arrClient, arrInstance, pageRecords =>
-                {
-                    records.AddRange(pageRecords);
-                    return Task.CompletedTask;
-                });
+                snapshots[instanceId] = await queueReader.ReadAllAsync(arrClient, arrInstance);
             }
             catch (OperationCanceledException)
             {
@@ -311,8 +316,6 @@ public class SeekerCommandMonitor : BackgroundService
             {
                 _logger.LogWarning(ex, "Failed to inspect the download queue on {Instance}", arrInstance.Name);
             }
-
-            snapshots[instanceId] = records;
         }
 
         return snapshots;
@@ -322,7 +325,8 @@ public class SeekerCommandMonitor : BackgroundService
         SeekerCommandTracker tracker,
         Dictionary<Guid, ArrInstance> instancesById,
         Dictionary<Guid, IReadOnlyList<QueueRecord>> queueSnapshots,
-        IEventPublisher eventPublisher)
+        IEventPublisher eventPublisher,
+        EventsContext eventsContext)
     {
         try
         {
@@ -344,13 +348,33 @@ public class SeekerCommandMonitor : BackgroundService
                 _logger.LogWarning(
                     "Search command {CommandId} for '{Title}' on {Instance} finished with status {Status} (event {EventId})",
                     tracker.CommandId, tracker.ItemTitle, arrInstance.Name, tracker.Status, tracker.EventId);
+                await RecordUnitOutcomeAsync(eventsContext, tracker, SeekerSearchOutcome.Failed);
                 return true;
             }
 
-            IReadOnlyList<QueueRecord> queue = queueSnapshots.GetValueOrDefault(tracker.ArrInstanceId, []);
+            if (!queueSnapshots.TryGetValue(tracker.ArrInstanceId, out IReadOnlyList<QueueRecord>? queue))
+            {
+                _logger.LogDebug(
+                    "Deferring outcome of search command {CommandId} for '{Title}' until the queue on {Instance} can be read (event {EventId})",
+                    tracker.CommandId, tracker.ItemTitle, arrInstance.Name, tracker.EventId);
+                return false;
+            }
+
             List<string>? grabbedItems = FindGrabbedItems(tracker, arrInstance, queue);
+
+            // The arr completes the command a moment before its queue lists the grab
+            if (grabbedItems is null && _emptyQueueRechecks.Add(tracker.Id))
+            {
+                _logger.LogDebug(
+                    "Rechecking the queue on {Instance} for '{Title}' on the next pass (event {EventId})",
+                    arrInstance.Name, tracker.ItemTitle, tracker.EventId);
+                return false;
+            }
+
             await eventPublisher.PublishSearchCompleted(tracker.EventId, SearchCommandStatus.Completed, instanceType, instanceUrl, grabbedItems);
             _logger.LogDebug("Search command completed for event {EventId}", tracker.EventId);
+            await RecordUnitOutcomeAsync(eventsContext, tracker,
+                grabbedItems is null ? SeekerSearchOutcome.NothingGrabbed : SeekerSearchOutcome.Grabbed);
 
             return true;
         }
@@ -364,6 +388,71 @@ public class SeekerCommandMonitor : BackgroundService
                 "Failed to publish the outcome of search command {CommandId} for '{Title}' (event {EventId})",
                 tracker.CommandId, tracker.ItemTitle, tracker.EventId);
             return false;
+        }
+    }
+
+    /// <summary>
+    /// Stores the result of a proactive search on its unit and cycle.
+    /// </summary>
+    private async Task RecordUnitOutcomeAsync(EventsContext eventsContext, SeekerCommandTracker tracker, SeekerSearchOutcome outcome)
+    {
+        // The event is already published, so a failure here must not send the tracker round again.
+        try
+        {
+            Guid? cycleId = await eventsContext.Events
+                .Where(e => e.Id == tracker.EventId)
+                .Select(e => e.CycleId)
+                .FirstOrDefaultAsync();
+
+            // Replacement searches have no cycle and no unit.
+            if (cycleId is null)
+            {
+                return;
+            }
+
+            SeekerHistory? unit = await eventsContext.SeekerHistory
+                .FirstOrDefaultAsync(h => h.ArrInstanceId == tracker.ArrInstanceId
+                                          && h.ExternalItemId == tracker.ExternalItemId
+                                          && h.SeasonNumber == tracker.SeasonNumber
+                                          && h.EpisodeId == tracker.EpisodeId
+                                          && !h.IsDryRun);
+
+            if (unit is not null && unit.CycleId == cycleId.Value)
+            {
+                unit.LastOutcome = outcome;
+
+                if (outcome is SeekerSearchOutcome.NothingGrabbed)
+                {
+                    unit.ConsecutiveMisses++;
+                    unit.LastMissAt = unit.LastSearchedAt;
+                }
+            }
+
+            if (outcome is not SeekerSearchOutcome.Grabbed)
+            {
+                return;
+            }
+
+            if (unit is not null)
+            {
+                unit.Grabs++;
+                unit.ConsecutiveMisses = 0;
+                unit.LastMissAt = null;
+            }
+
+            SeekerCycle? cycle = await eventsContext.SeekerCycles.FindAsync(cycleId.Value);
+            if (cycle is not null)
+            {
+                cycle.GrabbedUnits++;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to record the outcome of '{Title}' (event {EventId})", tracker.ItemTitle, tracker.EventId);
         }
     }
 
@@ -402,10 +491,7 @@ public class SeekerCommandMonitor : BackgroundService
         IReadOnlyList<QueueRecord> queue)
     {
         List<string> grabbedTitles = queue
-            .Where(r => arrInstance.ArrConfig.Type == InstanceType.Radarr
-                ? r.MovieId == tracker.ExternalItemId
-                : r.SeriesId == tracker.ExternalItemId
-                    && (tracker.SeasonNumber == 0 || r.SeasonNumber == tracker.SeasonNumber))
+            .Where(r => MatchesTracker(r, tracker, arrInstance))
             .Where(r => !string.IsNullOrEmpty(r.DownloadId))
             .GroupBy(r => r.DownloadId)
             .Select(g => g.First())
@@ -421,4 +507,25 @@ public class SeekerCommandMonitor : BackgroundService
 
         return grabbedTitles.Count > 0 ? grabbedTitles : null;
     }
+
+    /// <summary>
+    /// Tells whether a queue record holds what the search asked for.
+    /// Each arr fills its own id on the record, so match the tracker against that id.
+    /// </summary>
+    private static bool MatchesTracker(QueueRecord record, SeekerCommandTracker tracker, ArrInstance arrInstance) =>
+        arrInstance.ArrConfig.Type switch
+        {
+            InstanceType.Radarr => record.MovieId == tracker.ExternalItemId,
+            InstanceType.Whisparr when arrInstance.Version is 3 => record.MovieId == tracker.ExternalItemId,
+            InstanceType.Lidarr => tracker.EpisodeId > 0
+                ? record.AlbumId == tracker.EpisodeId
+                : record.AlbumId == tracker.ExternalItemId,
+            InstanceType.Readarr => record.BookId == tracker.ExternalItemId,
+            InstanceType.Chaptarr => tracker.EpisodeId > 0
+                ? record.BookId == tracker.EpisodeId
+                : record.BookId == tracker.ExternalItemId,
+            _ => tracker.EpisodeId > 0
+                ? record.EpisodeId == tracker.EpisodeId
+                : record.SeriesId == tracker.ExternalItemId && record.SeasonNumber == tracker.SeasonNumber,
+        };
 }

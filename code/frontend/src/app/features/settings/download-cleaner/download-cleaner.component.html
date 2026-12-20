@@ -81,6 +81,7 @@
             @if (!isSelectedClientDisabled()) {
             <div class="form-divider"></div>
 
+            @if (isSeedingCleanupCapableClient()) {
             <app-accordion header="Seeding Rules" subtitle="Define cleanup rules per category" [(expanded)]="seedingRulesExpanded">
               @if (rulesReloading()) {
                 <div class="rules-loading">
@@ -151,7 +152,10 @@
                         }
                       </div>
                       <div class="rule-card__details">
-                        <span>Delete Files: {{ rule.deleteSourceFiles ? 'Yes' : 'No' }}</span>
+                        <span>Action: {{ rule.action }}</span>
+                        @if (rule.action === SeedingRuleAction.Delete) {
+                          <span>Delete Files: {{ rule.deleteSourceFiles ? 'Yes' : 'No' }}</span>
+                        }
                       </div>
                     </div>
                   }
@@ -163,7 +167,9 @@
                 </app-button>
               </div>
             </app-accordion>
+            }
 
+            @if (isUnlinkedCapableClient()) {
             <app-accordion header="Unlinked Downloads" subtitle="Clean up orphaned downloads" [(expanded)]="unlinkedExpanded">
               <div class="form-stack">
                 <app-toggle label="Enabled" [formField]="unlinkedForm.enabled"
@@ -173,7 +179,7 @@
                   <app-input label="Target Category" placeholder="unlinked" [formField]="unlinkedForm.targetCategory"
                     hint="Category to move unlinked downloads to. You have to create a seeding rule for this category if you want to remove the downloads."
                     helpKey="download-cleaner:unlinkedTargetCategory" />
-                  @if (isTagFilterableClient()) {
+                  @if (isTaggingCapableClient()) {
                     <app-toggle [label]="isSelectedClientTransmission() ? 'Use Label Instead' : 'Use Tag Instead'" [formField]="unlinkedForm.useTag"
                       [featureId]="isSelectedClientTransmission() ? 'unlinked-transmission-label': ''"
                       [hint]="isSelectedClientTransmission() ? 'When enabled, adds a label instead of changing the category' : 'When enabled, adds a tag instead of changing the category'"
@@ -199,9 +205,10 @@
                 </div>
               </div>
             </app-accordion>
+            }
 
             @if (isDeadTorrentCapableClient()) {
-            <app-accordion header="Dead Torrents" subtitle="Triage torrents with no seeders" featureId="dead-torrent" [(expanded)]="deadTorrentExpanded">
+            <app-accordion header="Dead Torrents" subtitle="Triage torrents with no seeders or removed from the tracker" featureId="dead-torrent" [(expanded)]="deadTorrentExpanded">
               <div class="form-stack">
                 <app-toggle label="Enabled" [formField]="deadTorrentForm.enabled"
                   hint="When enabled, torrents reporting no seeders (or whose tracker is unreachable) for a number of consecutive runs are moved to a target category/tag"
@@ -210,10 +217,15 @@
                   <app-input label="Target Category" placeholder="cleanuparr-dead" [formField]="deadTorrentForm.targetCategory"
                     hint="Category/tag dead torrents are moved to. Create a seeding rule for this category to control what happens next."
                     helpKey="download-cleaner:deadTorrentTargetCategory" />
-                  @if (isTagFilterableClient()) {
+                  @if (isTaggingCapableClient()) {
                     <app-toggle [label]="isSelectedClientTransmission() ? 'Use Label Instead' : 'Use Tag Instead'" [formField]="deadTorrentForm.useTag"
                       [hint]="isSelectedClientTransmission() ? 'When enabled, adds a label instead of changing the category' : 'When enabled, uses a tag instead of category'"
                       helpKey="download-cleaner:deadTorrentUseTag" />
+                  }
+                  @if (isIgnoreSeedersCapableClient()) {
+                    <app-toggle label="Ignore Seeders" [formField]="deadTorrentForm.ignoreSeeders"
+                      hint="Only strike torrents the tracker reports as unregistered"
+                      helpKey="download-cleaner:deadTorrentIgnoreSeeders" featureId="dead-torrent-ignore-seeders" />
                   }
                   <app-number-input label="Strikes" [formField]="deadTorrentForm.maxStrikes" [step]="1"
                     [error]="deadTorrentForm.maxStrikes().errors()[0]?.message"
@@ -318,6 +330,7 @@
   [(visible)]="ruleModalVisible"
   [clientId]="selectedClientId()"
   [isTagFilterableClient]="isTagFilterableClient()"
+  [restrictedSeedingClient]="isRestrictedSeedingClient()"
   [isSelectedClientTransmission]="isSelectedClientTransmission()"
   [isSeedersFilterableClient]="isSeedersFilterableClient()"
   [isInactivityFilterableClient]="isSelectedClientQBittorrent()"

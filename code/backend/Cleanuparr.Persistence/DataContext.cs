@@ -16,7 +16,6 @@ using Cleanuparr.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
-using Serilog.Events;
 
 namespace Cleanuparr.Persistence;
 
@@ -51,6 +50,8 @@ public class DataContext : DbContext
 
     public DbSet<RTorrentSeedingRule> RTorrentSeedingRules { get; set; }
 
+    public DbSet<AmuleSeedingRule> AmuleSeedingRules { get; set; }
+
     public DbSet<UnlinkedConfig> UnlinkedConfigs { get; set; }
 
     public DbSet<DeadTorrentConfig> DeadTorrentConfigs { get; set; }
@@ -74,6 +75,10 @@ public class DataContext : DbContext
     public DbSet<DiscordConfig> DiscordConfigs { get; set; }
 
     public DbSet<GotifyConfig> GotifyConfigs { get; set; }
+
+    public DbSet<WebhookConfig> WebhookConfigs { get; set; }
+
+    public DbSet<EmailConfig> EmailConfigs { get; set; }
 
     public DbSet<BlacklistSyncHistory> BlacklistSyncHistory { get; set; }
 
@@ -133,57 +138,12 @@ public class DataContext : DbContext
 
         modelBuilder.Entity<GeneralConfig>(entity =>
         {
-            entity.ComplexProperty(e => e.Log, cp =>
-            {
-                cp.Property(l => l.Level).HasConversion<LowercaseEnumConverter<LogEventLevel>>();
-            });
-
             entity.ComplexProperty(e => e.Auth, cp =>
             {
                 cp.Property(a => a.TrustedNetworks)
                     .HasConversion(
                         v => string.Join(',', v),
                         v => v.Split(',', StringSplitOptions.RemoveEmptyEntries).ToList());
-            });
-        });
-        
-        modelBuilder.Entity<QueueCleanerConfig>(entity =>
-        {
-            entity.ComplexProperty(e => e.FailedImport, cp =>
-            {
-                cp.Property(x => x.PatternMode).HasConversion<LowercaseEnumConverter<PatternMode>>();
-            });
-        });
-        
-        modelBuilder.Entity<ContentBlockerConfig>(entity =>
-        {
-            entity.ComplexProperty(e => e.Sonarr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.Radarr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.Lidarr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.Readarr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.Whisparr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.Sportarr, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
-            });
-            entity.ComplexProperty(e => e.LazyLibrarian, cp =>
-            {
-                cp.Property(s => s.BlocklistType).HasConversion<LowercaseEnumConverter<BlocklistType>>();
             });
         });
         
@@ -199,8 +159,6 @@ public class DataContext : DbContext
         // Configure new notification system relationships
         modelBuilder.Entity<NotificationConfig>(entity =>
         {
-            entity.Property(e => e.Type).HasConversion(new LowercaseEnumConverter<NotificationProviderType>());
-
             entity.HasOne(p => p.NotifiarrConfiguration)
                   .WithOne(c => c.NotificationConfig)
                   .HasForeignKey<NotifiarrConfig>(c => c.NotificationConfigId)
@@ -236,6 +194,16 @@ public class DataContext : DbContext
                 .HasForeignKey<GotifyConfig>(c => c.NotificationConfigId)
                 .OnDelete(DeleteBehavior.Cascade);
 
+            entity.HasOne(p => p.WebhookConfiguration)
+                .WithOne(c => c.NotificationConfig)
+                .HasForeignKey<WebhookConfig>(c => c.NotificationConfigId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasOne(p => p.EmailConfiguration)
+                .WithOne(c => c.NotificationConfig)
+                .HasForeignKey<EmailConfig>(c => c.NotificationConfigId)
+                .OnDelete(DeleteBehavior.Cascade);
+
             entity.HasIndex(p => p.Name).IsUnique();
 
         });
@@ -267,6 +235,16 @@ public class DataContext : DbContext
 
         // Configure per-client seeding rule relationships and JSON list converters
         var jsonListConverter = new JsonStringListConverter();
+
+        modelBuilder.Entity<WebhookConfig>(entity =>
+        {
+            entity.Property(w => w.Headers).HasConversion(jsonListConverter);
+        });
+
+        modelBuilder.Entity<EmailConfig>(entity =>
+        {
+            entity.Property(e => e.To).HasConversion(jsonListConverter);
+        });
 
         modelBuilder.Entity<QBitSeedingRule>(entity =>
         {
@@ -317,6 +295,17 @@ public class DataContext : DbContext
         });
 
         modelBuilder.Entity<RTorrentSeedingRule>(entity =>
+        {
+            entity.HasOne(s => s.DownloadClientConfig)
+                  .WithMany()
+                  .HasForeignKey(s => s.DownloadClientConfigId)
+                  .OnDelete(DeleteBehavior.Cascade);
+
+            entity.Property(s => s.Categories).HasConversion(jsonListConverter);
+            entity.Property(s => s.TrackerPatterns).HasConversion(jsonListConverter);
+        });
+
+        modelBuilder.Entity<AmuleSeedingRule>(entity =>
         {
             entity.HasOne(s => s.DownloadClientConfig)
                   .WithMany()
@@ -395,28 +384,9 @@ public class DataContext : DbContext
                     u => u == null ? 0 : u.OriginalString.GetHashCode(),
                     u => u == null ? null! : new Uri(u.OriginalString, UriKind.RelativeOrAbsolute)));
             }
-
-            var enumProperties = entityType.ClrType.GetProperties()
-                .Where(p => !p.IsDefined(typeof(System.ComponentModel.DataAnnotations.Schema.NotMappedAttribute), true))
-                .Where(p => p.PropertyType.IsEnum ||
-                            (p.PropertyType.IsGenericType &&
-                             p.PropertyType.GetGenericTypeDefinition() == typeof(Nullable<>) &&
-                             p.PropertyType.GetGenericArguments()[0].IsEnum));
-
-            foreach (var property in enumProperties)
-            {
-                var enumType = property.PropertyType.IsEnum
-                    ? property.PropertyType
-                    : property.PropertyType.GetGenericArguments()[0];
-
-                var converterType = typeof(LowercaseEnumConverter<>).MakeGenericType(enumType);
-                var converter = Activator.CreateInstance(converterType);
-
-                modelBuilder.Entity(entityType.ClrType)
-                    .Property(property.Name)
-                    .HasConversion((ValueConverter)converter!);
-            }
         }
+
+        modelBuilder.ApplyLowercaseEnumConversions();
     }
 
     private void SetDbContextOptions(DbContextOptionsBuilder optionsBuilder)

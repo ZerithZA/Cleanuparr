@@ -1,13 +1,6 @@
 using Cleanuparr.Domain.Entities.HealthCheck;
-using Cleanuparr.Infrastructure.Events;
-using Cleanuparr.Infrastructure.Events.Interfaces;
-using Cleanuparr.Infrastructure.Features.Files;
-using Cleanuparr.Infrastructure.Features.ItemStriker;
-using Cleanuparr.Infrastructure.Features.MalwareBlocker;
+using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Http;
-using Cleanuparr.Infrastructure.Interceptors;
-using Cleanuparr.Infrastructure.Services;
-using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence.Models.Configuration;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -16,7 +9,7 @@ using Transmission.API.RPC.Entity;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Transmission;
 
-public partial class TransmissionService : DownloadService, ITransmissionService
+public partial class TransmissionService : DownloadService, IOrphanClaimsCapable, IQueueCheckCapable, IFileBlockingCapable, IUnlinkedFilterCapable, IDeadTorrentCapable, IErrorRecoveryCapable, ITaggingCapable, IAltSpeedLimitCapable, IFileListingCapable
 {
     private readonly ITransmissionClientWrapper _client;
     private bool? _altSpeedLimitActive;
@@ -41,33 +34,27 @@ public partial class TransmissionService : DownloadService, ITransmissionService
         TorrentFields.TOTAL_SIZE,
         TorrentFields.LABELS,
         TorrentFields.IS_FINISHED,
+        TorrentFields.ADDED_DATE,
+        TorrentFields.ERROR,
+        TorrentFields.ERROR_STRING,
     ];
 
     public TransmissionService(
         ILogger<TransmissionService> logger,
-        IFilenameEvaluator filenameEvaluator,
-        IStriker striker,
-        IDryRunInterceptor dryRunInterceptor,
-        IHardLinkFileService hardLinkFileService,
         IDynamicHttpClientProvider httpClientProvider,
-        IEventPublisher eventPublisher,
-        IBlocklistProvider blocklistProvider,
-        DownloadClientConfig downloadClientConfig,
-        IQueueRuleEvaluator queueRuleEvaluator,
-        ISeedingRuleEvaluator seedingRuleEvaluator
-    ) : base(
-        logger,
-        filenameEvaluator, striker, dryRunInterceptor, hardLinkFileService,
-        httpClientProvider, eventPublisher, blocklistProvider, downloadClientConfig, queueRuleEvaluator, seedingRuleEvaluator
-    )
+        DownloadClientConfig downloadClientConfig
+    ) : base(logger, httpClientProvider, downloadClientConfig)
     {
         UriBuilder uriBuilder = new(_downloadClientConfig.Url);
         uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/rpc";
+
+        // In Digest mode the handler's CredentialCache answers instead.
+        bool useBasicAuth = _downloadClientConfig.HttpAuthType == HttpAuthType.Basic;
         var client = new Client(
             _httpClient,
             uriBuilder.Uri.ToString(),
-            login: _downloadClientConfig.Username,
-            password: _downloadClientConfig.Password
+            login: useBasicAuth ? _downloadClientConfig.Username : null,
+            password: useBasicAuth ? _downloadClientConfig.Password : null
         );
         _client = new TransmissionClientWrapper(client);
     }
@@ -75,22 +62,10 @@ public partial class TransmissionService : DownloadService, ITransmissionService
     // Internal constructor for testing
     internal TransmissionService(
         ILogger<TransmissionService> logger,
-        IFilenameEvaluator filenameEvaluator,
-        IStriker striker,
-        IDryRunInterceptor dryRunInterceptor,
-        IHardLinkFileService hardLinkFileService,
         IDynamicHttpClientProvider httpClientProvider,
-        IEventPublisher eventPublisher,
-        IBlocklistProvider blocklistProvider,
         DownloadClientConfig downloadClientConfig,
-        IQueueRuleEvaluator queueRuleEvaluator,
-        ISeedingRuleEvaluator seedingRuleEvaluator,
         ITransmissionClientWrapper clientWrapper
-    ) : base(
-        logger,
-        filenameEvaluator, striker, dryRunInterceptor, hardLinkFileService,
-        httpClientProvider, eventPublisher, blocklistProvider, downloadClientConfig, queueRuleEvaluator, seedingRuleEvaluator
-    )
+    ) : base(logger, httpClientProvider, downloadClientConfig)
     {
         _client = clientWrapper;
     }
@@ -178,7 +153,8 @@ public partial class TransmissionService : DownloadService, ITransmissionService
         }
     }
     
-    protected override async Task<bool> IsAltSpeedLimitActiveAsync()
+    /// <inheritdoc/>
+    public async Task<bool> IsAltSpeedLimitActiveAsync()
     {
         if (_altSpeedLimitActive is not null)
         {
@@ -197,10 +173,6 @@ public partial class TransmissionService : DownloadService, ITransmissionService
         }
 
         return _altSpeedLimitActive.Value;
-    }
-
-    public override void Dispose()
-    {
     }
 
     private async Task<TorrentInfo?> GetTorrentAsync(string hash)

@@ -1,11 +1,10 @@
 using System.Text.Json;
 using Cleanuparr.Domain.Entities.AppStatus;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Models;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.General;
 using Cleanuparr.Shared.Helpers;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -16,11 +15,12 @@ namespace Cleanuparr.Infrastructure.Services;
 public sealed class AppStatusRefreshService : BackgroundService
 {
     private readonly ILogger<AppStatusRefreshService> _logger;
-    private readonly IHubContext<AppHub> _hubContext;
+    private readonly IStatusNotifier _statusNotifier;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly AppStatusSnapshot _snapshot;
     private readonly JsonSerializerOptions _jsonOptions;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TimeProvider _timeProvider;
     private AppStatus? _lastBroadcast;
 
     private static readonly Uri StatusUri = new("https://cleanuparr-status.pages.dev/status.json");
@@ -29,26 +29,28 @@ public sealed class AppStatusRefreshService : BackgroundService
 
     public AppStatusRefreshService(
         ILogger<AppStatusRefreshService> logger,
-        IHubContext<AppHub> hubContext,
+        IStatusNotifier statusNotifier,
         IHttpClientFactory httpClientFactory,
         AppStatusSnapshot snapshot,
         JsonSerializerOptions jsonOptions,
-        IServiceScopeFactory scopeFactory
+        IServiceScopeFactory scopeFactory,
+        TimeProvider timeProvider
     )
     {
         _logger = logger;
-        _hubContext = hubContext;
+        _statusNotifier = statusNotifier;
         _httpClientFactory = httpClientFactory;
         _snapshot = snapshot;
         _jsonOptions = jsonOptions;
         _scopeFactory = scopeFactory;
+        _timeProvider = timeProvider;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
         {
-            await Task.Delay(StartupDelay, stoppingToken);
+            await Task.Delay(StartupDelay, _timeProvider, stoppingToken);
         }
         catch (OperationCanceledException)
         {
@@ -61,7 +63,7 @@ public sealed class AppStatusRefreshService : BackgroundService
 
             try
             {
-                await Task.Delay(PollInterval, stoppingToken);
+                await Task.Delay(PollInterval, _timeProvider, stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -141,7 +143,7 @@ public sealed class AppStatusRefreshService : BackgroundService
             return;
         }
 
-        await _hubContext.Clients.All.SendAsync("AppStatusUpdated", status, cancellationToken);
+        await _statusNotifier.NotifyAppStatusAsync(status, cancellationToken);
         _lastBroadcast = status;
     }
 }

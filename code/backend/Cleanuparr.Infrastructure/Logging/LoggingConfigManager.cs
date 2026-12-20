@@ -53,6 +53,7 @@ public static class LoggingConfigManager
             InstanceType.Whisparr.ToString(),
             InstanceType.Sportarr.ToString(),
             InstanceType.LazyLibrarian.ToString(),
+            InstanceType.Chaptarr.ToString(),
             "SYSTEM"
         ];
         int catPadding = categoryNames.Max(x => x.Length) + 2;
@@ -89,6 +90,8 @@ public static class LoggingConfigManager
             ? new ArchiveHooks(
                 retainedFileCountLimit: config.Log.ArchiveRetainedCount,
                 retainedFileTimeLimit: config.Log.ArchiveTimeLimitHours > 0 ? TimeSpan.FromHours(config.Log.ArchiveTimeLimitHours) : null,
+                // Serilog is configured outside the container, so the clock comes from the system directly.
+                timeProvider: TimeProvider.System,
                 compressionLevel: CompressionLevel.SmallestSize
             )
             : null;
@@ -105,12 +108,11 @@ public static class LoggingConfigManager
             hooks: archiveHooks
         );
 
-        // Add SignalR sink for real-time log updates
-        logConfig.WriteTo.Sink(SignalRLogSink.Instance);
+        // Add the realtime sink for live log updates
+        logConfig.WriteTo.Sink(RealtimeLogSink.Instance);
 
         // Apply standard overrides
         logConfig
-            .MinimumLevel.Override("MassTransit", LogEventLevel.Warning)
             .MinimumLevel.Override("Microsoft.Hosting.Lifetime", LogEventLevel.Information)
             .MinimumLevel.Override("Microsoft", LogEventLevel.Warning)
             .MinimumLevel.Override("Microsoft.AspNetCore.DataProtection", LogEventLevel.Error)

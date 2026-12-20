@@ -24,9 +24,11 @@ export const TEST_CONFIG = {
     notifyAdminUrl: 'http://localhost:9300/__admin',
     blocklistAdminUrl: 'http://localhost:9400/__admin',
     indexerAdminUrl: 'http://localhost:9500/__admin',
+    mailpitSmtpPort: 9325,
+    mailpitApiUrl: 'http://localhost:9326',
   },
 
-  // The real Sonarr and Radarr containers.
+  // The real Sonarr, Radarr, Whisparr v3, Whisparr v2, Lidarr, Chaptarr and Sportarr containers.
   // Their api keys come from the committed seed in e2e/arr-seed.
   liveArr: {
     sonarrUrl: 'http://localhost:8989',
@@ -35,6 +37,60 @@ export const TEST_CONFIG = {
     radarrApiKey: '0000000000000000000000000000e2e2',
     seededSeriesTitle: 'Agatha All Along',
     seededMovieTitle: 'F1',
+    whisparrUrl: 'http://localhost:6970',
+    whisparrApiKey: '0000000000000000000000000000e2e6',
+    seededWhisparrTitle: 'Package Holiday',
+    whisparr2Url: 'http://localhost:6971',
+    whisparr2ApiKey: '0000000000000000000000000000e2e8',
+    seededWhisparr2Title: 'Tushy',
+    lidarrUrl: 'http://localhost:8686',
+    lidarrApiKey: '0000000000000000000000000000e2e7',
+    seededArtistName: 'Jeff Buckley',
+    seededAlbumTitle: 'Grace',
+    chaptarrUrl: 'http://localhost:8789',
+    chaptarrApiKey: '0000000000000000000000000000e2e9',
+    seededAuthorName: 'Delia Ray',
+    seededBookTitle: 'Finding Fortune',
+    sportarrUrl: 'http://localhost:1867',
+    sportarrApiKey: '0000000000000000000000000000e2ea',
+    seededLeagueName: 'UFC',
+  },
+
+  // The Whisparr v2 seed keeps two years of one site.
+  // Every other year was pruned, and the scene titles are placeholders.
+  whisparr2Seed: {
+    siteId: 1,
+    // All four scenes are monitored and missing: the Seeker searches the whole year.
+    yearSearch: {
+      year: 2019,
+      scenes: [
+        { id: 256, releaseDate: '2019-01-01' },
+        { id: 257, releaseDate: '2019-01-06' },
+        { id: 258, releaseDate: '2019-01-11' },
+        { id: 259, releaseDate: '2019-01-16' },
+      ],
+    },
+    // Only scene 183 is monitored and scene 184 has a file, so the Seeker searches scene 183 alone.
+    singleScene: {
+      year: 2018,
+      monitored: { id: 183, releaseDate: '2018-01-01' },
+      withFile: { id: 184, releaseDate: '2018-01-06' },
+      unmonitored: { id: 185, releaseDate: '2018-01-11' },
+    },
+  },
+
+  // Auth proxy in front of wiremock-dlc (proxyuser / proxypass).
+  authProxy: {
+    basicUrl: 'http://localhost:8099/basic',
+    digestUrl: 'http://localhost:8099/digest',
+    username: 'proxyuser',
+    password: 'proxypass',
+  },
+
+  // Real qBittorrent container: the API key seeded into
+  // test-data/qbittorrent-config/qBittorrent/qBittorrent.conf by setup-test-data.sh.
+  liveQbittorrent: {
+    apiKey: 'qbt_0000000000000000000000000e2e',
   },
 
   // The real LazyLibrarian container.

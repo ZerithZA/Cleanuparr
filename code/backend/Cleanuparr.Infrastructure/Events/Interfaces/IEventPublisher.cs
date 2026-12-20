@@ -1,5 +1,6 @@
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Persistence.Models.Events;
+using Cleanuparr.Persistence.Models.State;
 
 namespace Cleanuparr.Infrastructure.Events.Interfaces;
 
@@ -18,7 +19,7 @@ public interface IEventPublisher
     /// <summary>
     /// Records a strike for a download and sends a notification.
     /// </summary>
-    Task PublishStrike(StrikeType strikeType, int strikeCount, string hash, string itemName, Guid? strikeId = null);
+    Task PublishStrike(StrikeType strikeType, int strikeCount, string hash, string itemName, Guid strikeId);
 
     /// <summary>
     /// Records that a download recovered and that its strikes of this type are clear.
@@ -31,9 +32,19 @@ public interface IEventPublisher
     Task PublishQueueItemDeleted(bool removeFromClient, DeleteReason deleteReason);
 
     /// <summary>
+    /// Records that an arr was made to import a download it had blocked, and sends a notification.
+    /// </summary>
+    Task PublishForceImported(string itemTitle, string hash);
+
+    /// <summary>
     /// Records that a download was cleaned and sends a notification.
     /// </summary>
     Task PublishDownloadCleaned(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason);
+
+    /// <summary>
+    /// Records that a download was stopped and sends a notification.
+    /// </summary>
+    Task PublishDownloadStopped(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason);
 
     /// <summary>
     /// Records that the category or the tag of a download changed.
@@ -54,7 +65,7 @@ public interface IEventPublisher
     /// Records that a search started for an item.
     /// </summary>
     /// <returns>The ID of the new event.</returns>
-    Task<Guid> PublishSearchTriggered(string itemTitle, SeekerSearchType searchType, SeekerSearchReason searchReason, Guid? cycleId = null, bool? isDryRun = null);
+    Task<Guid> PublishSearchTriggered(string itemTitle, SeekerSearchType searchType, SeekerSearchReason searchReason, Guid? cycleId = null, bool? isDryRun = null, SeekerContentKind? contentKind = null);
 
     /// <summary>
     /// Sets the terminal status of a search event and records the grabbed items.
@@ -65,6 +76,21 @@ public interface IEventPublisher
     /// Sets the status of a search event to started.
     /// </summary>
     Task PublishSearchStarted(Guid eventId);
+
+    /// <summary>
+    /// Records an orphaned entry moved to the orphaned directory and notifies about it
+    /// </summary>
+    Task PublishOrphanedFileMoved(string sourcePath, string destinationPath);
+
+    /// <summary>
+    /// Records an orphaned entry deleted after the purge window and notifies about it
+    /// </summary>
+    Task PublishOrphanedFilePurged(string path, int purgeAfterHours);
+
+    /// <summary>
+    /// Records the first completion of a Seeker cycle and notifies about it. Later completions of the same cycle are ignored.
+    /// </summary>
+    Task PublishSeekerCycleCompleted(SeekerCycle cycle, string instanceName);
 
     /// <summary>
     /// Fails each search event of an arr instance that has no terminal status.

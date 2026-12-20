@@ -1,37 +1,23 @@
 using Cleanuparr.Domain.Entities.HealthCheck;
-using Cleanuparr.Infrastructure.Events.Interfaces;
-using Cleanuparr.Infrastructure.Features.Files;
-using Cleanuparr.Infrastructure.Features.ItemStriker;
-using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Infrastructure.Http;
-using Cleanuparr.Infrastructure.Interceptors;
-using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence.Models.Configuration;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
 
-public partial class RTorrentService : DownloadService, IRTorrentService
+public partial class RTorrentService : DownloadService, IOrphanClaimsCapable, IQueueCheckCapable, IFileBlockingCapable, ISeedingCleanupCapable, IUnlinkedCapable, IFloodTagsCapable, IClientClaimedPathsCapable
 {
     private readonly IRTorrentClientWrapper _client;
+    private readonly TimeProvider _timeProvider;
 
     public RTorrentService(
         ILogger<RTorrentService> logger,
-        IFilenameEvaluator filenameEvaluator,
-        IStriker striker,
-        IDryRunInterceptor dryRunInterceptor,
-        IHardLinkFileService hardLinkFileService,
         IDynamicHttpClientProvider httpClientProvider,
-        IEventPublisher eventPublisher,
-        IBlocklistProvider blocklistProvider,
         DownloadClientConfig downloadClientConfig,
-        IQueueRuleEvaluator queueRuleEvaluator,
-        ISeedingRuleEvaluator seedingRuleEvaluator
-    ) : base(
-        logger, filenameEvaluator, striker, dryRunInterceptor, hardLinkFileService,
-        httpClientProvider, eventPublisher, blocklistProvider, downloadClientConfig, queueRuleEvaluator, seedingRuleEvaluator
-    )
+        TimeProvider timeProvider
+    ) : base(logger, httpClientProvider, downloadClientConfig)
     {
+        _timeProvider = timeProvider;
         var rtorrentClient = new RTorrentClient(downloadClientConfig, _httpClient);
         _client = new RTorrentClientWrapper(rtorrentClient);
     }
@@ -39,22 +25,13 @@ public partial class RTorrentService : DownloadService, IRTorrentService
     // Internal constructor for testing
     internal RTorrentService(
         ILogger<RTorrentService> logger,
-        IFilenameEvaluator filenameEvaluator,
-        IStriker striker,
-        IDryRunInterceptor dryRunInterceptor,
-        IHardLinkFileService hardLinkFileService,
         IDynamicHttpClientProvider httpClientProvider,
-        IEventPublisher eventPublisher,
-        IBlocklistProvider blocklistProvider,
         DownloadClientConfig downloadClientConfig,
-        IQueueRuleEvaluator queueRuleEvaluator,
-        ISeedingRuleEvaluator seedingRuleEvaluator,
+        TimeProvider timeProvider,
         IRTorrentClientWrapper clientWrapper
-    ) : base(
-        logger, filenameEvaluator, striker, dryRunInterceptor, hardLinkFileService,
-        httpClientProvider, eventPublisher, blocklistProvider, downloadClientConfig, queueRuleEvaluator, seedingRuleEvaluator
-    )
+    ) : base(logger, httpClientProvider, downloadClientConfig)
     {
+        _timeProvider = timeProvider;
         _client = clientWrapper;
     }
 
@@ -99,9 +76,5 @@ public partial class RTorrentService : DownloadService, IRTorrentService
                 ResponseTime = stopwatch.Elapsed
             };
         }
-    }
-
-    public override void Dispose()
-    {
     }
 }

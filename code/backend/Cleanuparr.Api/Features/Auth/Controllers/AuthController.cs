@@ -8,6 +8,7 @@ using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Infrastructure.Features.Auth;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Auth;
+using Cleanuparr.Shared.Helpers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -30,6 +31,7 @@ public sealed class AuthController : ControllerBase
     private readonly LoginAttemptTracker _loginAttemptTracker;
     private readonly ILogger<AuthController> _logger;
     private readonly IWebHostEnvironment _environment;
+    private readonly TimeProvider _timeProvider;
 
     public AuthController(
         UsersContext usersContext,
@@ -41,7 +43,8 @@ public sealed class AuthController : ControllerBase
         IOidcAuthService oidcAuthService,
         LoginAttemptTracker loginAttemptTracker,
         ILogger<AuthController> logger,
-        IWebHostEnvironment environment)
+        IWebHostEnvironment environment,
+        TimeProvider timeProvider)
     {
         _usersContext = usersContext;
         _dataContext = dataContext;
@@ -53,6 +56,7 @@ public sealed class AuthController : ControllerBase
         _loginAttemptTracker = loginAttemptTracker;
         _logger = logger;
         _environment = environment;
+        _timeProvider = timeProvider;
     }
 
     [HttpGet("status")]
@@ -111,14 +115,14 @@ public sealed class AuthController : ControllerBase
                 TotpEnabled = false,
                 ApiKey = GenerateApiKey(),
                 SetupCompleted = false,
-                CreatedAt = DateTimeOffset.UtcNow,
-                UpdatedAt = DateTimeOffset.UtcNow
+                CreatedAt = _timeProvider.GetUtcNow(),
+                UpdatedAt = _timeProvider.GetUtcNow()
             };
 
             _usersContext.Users.Add(user);
             await _usersContext.SaveChangesAsync();
 
-            _logger.LogInformation("Admin account created for user {Username}", request.Username);
+            _logger.LogInformation("Admin account created for user {Username}", request.Username.SanitizeForLog());
 
             return Created("", new { userId = user.Id });
         }
@@ -149,7 +153,7 @@ public sealed class AuthController : ControllerBase
             }
 
             // Secret is finalized on verify
-            TotpSetupResponse setup = TwoFactorSecretRotation.Rotate(_totpService, _usersContext, user);
+            TotpSetupResponse setup = TwoFactorSecretRotation.Rotate(_totpService, _usersContext, user, _timeProvider);
 
             await _usersContext.SaveChangesAsync();
 
@@ -189,12 +193,12 @@ public sealed class AuthController : ControllerBase
             }
 
             user.TotpEnabled = true;
-            user.UpdatedAt = DateTimeOffset.UtcNow;
+            user.UpdatedAt = _timeProvider.GetUtcNow();
             await _usersContext.SaveChangesAsync();
 
             _logger.LogInformation("2FA enabled for user {Username}", user.Username);
 
-            return Ok(new { message = "2FA verified and enabled" });
+            return Ok(new { Message = "2FA verified and enabled" });
         }
         finally
         {
@@ -220,12 +224,12 @@ public sealed class AuthController : ControllerBase
             }
 
             user.SetupCompleted = true;
-            user.UpdatedAt = DateTimeOffset.UtcNow;
+            user.UpdatedAt = _timeProvider.GetUtcNow();
             await _usersContext.SaveChangesAsync();
 
             _logger.LogInformation("Setup completed for user {Username}", user.Username);
 
-            return Ok(new { message = "Setup complete" });
+            return Ok(new { Message = "Setup complete" });
         }
         finally
         {
@@ -260,7 +264,7 @@ public sealed class AuthController : ControllerBase
             User current = await _usersContext.Users.FirstAsync(u => u.Id == user.Id);
 
             // Check lockout
-            if (LoginAttemptTracker.GetLockoutSecondsRemaining(current) is { } remaining)
+            if (_loginAttemptTracker.GetLockoutSecondsRemaining(current) is { } remaining)
             {
                 throw new RateLimitException("Account is locked", remaining);
             }
@@ -334,7 +338,7 @@ public sealed class AuthController : ControllerBase
                 return this.ProblemResult(StatusCodes.Status401Unauthorized, "Invalid login token");
             }
 
-            if (LoginAttemptTracker.GetLockoutSecondsRemaining(user) is { } remaining)
+            if (_loginAttemptTracker.GetLockoutSecondsRemaining(user) is { } remaining)
             {
                 throw new RateLimitException("Account is locked", remaining);
             }
@@ -379,13 +383,13 @@ public sealed class AuthController : ControllerBase
                 .Include(r => r.User)
                 .FirstOrDefaultAsync(r => r.TokenHash == tokenHash && r.RevokedAt == null);
 
-            if (storedToken is null || storedToken.ExpiresAt < DateTimeOffset.UtcNow)
+            if (storedToken is null || storedToken.ExpiresAt < _timeProvider.GetUtcNow())
             {
                 return this.ProblemResult(StatusCodes.Status401Unauthorized, "Invalid or expired refresh token");
             }
 
             // Revoke the old token (rotation)
-            storedToken.RevokedAt = DateTimeOffset.UtcNow;
+            storedToken.RevokedAt = _timeProvider.GetUtcNow();
 
             // Generate new tokens
             var response = await GenerateTokenResponse(storedToken.User);
@@ -412,11 +416,11 @@ public sealed class AuthController : ControllerBase
 
             if (storedToken is not null)
             {
-                storedToken.RevokedAt = DateTimeOffset.UtcNow;
+                storedToken.RevokedAt = _timeProvider.GetUtcNow();
                 await _usersContext.SaveChangesAsync();
             }
 
-            return Ok(new { message = "Logged out" });
+            return Ok(new { Message = "Logged out" });
         }
         finally
         {
@@ -477,7 +481,7 @@ public sealed class AuthController : ControllerBase
             user.PlexUsername = plexAccount.Username;
             user.PlexEmail = plexAccount.Email;
             user.PlexAuthToken = pinResult.AuthToken;
-            user.UpdatedAt = DateTimeOffset.UtcNow;
+            user.UpdatedAt = _timeProvider.GetUtcNow();
             await _usersContext.SaveChangesAsync();
 
             _logger.LogInformation("Plex account linked during setup for user {Username}: {PlexUsername}",
@@ -690,8 +694,8 @@ public sealed class AuthController : ControllerBase
             Id = Guid.NewGuid(),
             UserId = user.Id,
             TokenHash = HashRefreshToken(refreshToken),
-            ExpiresAt = DateTimeOffset.UtcNow.AddDays(7),
-            CreatedAt = DateTimeOffset.UtcNow
+            ExpiresAt = _timeProvider.GetUtcNow().AddDays(7),
+            CreatedAt = _timeProvider.GetUtcNow()
         });
 
         await _usersContext.SaveChangesAsync();
@@ -719,7 +723,7 @@ public sealed class AuthController : ControllerBase
             if (_totpService.VerifyRecoveryCode(code, recoveryCode.CodeHash))
             {
                 recoveryCode.IsUsed = true;
-                recoveryCode.UsedAt = DateTimeOffset.UtcNow;
+                recoveryCode.UsedAt = _timeProvider.GetUtcNow();
                 await _usersContext.SaveChangesAsync();
 
                 _logger.LogWarning("Recovery code used for user {Username}", user.Username);
@@ -732,7 +736,7 @@ public sealed class AuthController : ControllerBase
 
     private static string GenerateApiKey()
     {
-        var bytes = new byte[32];
+        var bytes = new byte[Constants.TokenByteLength];
         using var rng = RandomNumberGenerator.Create();
         rng.GetBytes(bytes);
         return Convert.ToHexString(bytes).ToLowerInvariant();

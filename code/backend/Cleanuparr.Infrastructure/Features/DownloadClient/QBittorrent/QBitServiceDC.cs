@@ -1,9 +1,9 @@
 using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Enums;
-using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Cleanuparr.Shared.Helpers;
 using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
 using QBittorrent.Client;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.QBittorrent;
@@ -11,7 +11,7 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.QBittorrent;
 public partial class QBitService
 {
     /// <inheritdoc/>
-    public override async Task<List<ITorrentItemWrapper>> GetSeedingDownloads()
+    public async Task<List<ITorrentItemWrapper>> GetSeedingDownloads()
     {
         var torrentList = await _client.GetTorrentListAsync(new TorrentListQuery { Filter = TorrentListFilter.Completed });
         if (torrentList is null)
@@ -22,9 +22,16 @@ public partial class QBitService
         var result = new List<ITorrentItemWrapper>();
         foreach (var torrent in torrentList.Where(x => !string.IsNullOrEmpty(x.Hash)))
         {
-            var trackers = await GetTrackersAsync(torrent.Hash!);
-            var properties = await _client.GetTorrentPropertiesAsync(torrent.Hash!);
-            bool isPrivate = properties?.AdditionalData.TryGetValue("is_private", out var dictValue) == true &&
+            IReadOnlyList<TorrentTracker>? trackers = await GetTrackersAsync(torrent.Hash);
+            TorrentProperties? properties = await _client.GetTorrentPropertiesAsync(torrent.Hash);
+
+            if (trackers is null || properties is null)
+            {
+                _logger.LogDebug("skip | torrent no longer exists in the download client | {Name}", torrent.Name);
+                continue;
+            }
+
+            bool isPrivate = properties.AdditionalData.TryGetValue("is_private", out JToken? dictValue) &&
                            bool.TryParse(dictValue?.ToString(), out bool boolValue) && boolValue;
 
             result.Add(new QBitItemWrapper(torrent, trackers, isPrivate));
@@ -34,45 +41,48 @@ public partial class QBitService
     }
 
     /// <inheritdoc/>
-    public override async Task<List<ITorrentItemWrapper>> GetAllTorrentsLite()
+    public async Task<List<IDownloadItem>> GetAllDownloadsLite()
     {
-        var torrentList = await _client.GetTorrentListAsync(new TorrentListQuery());
+        IReadOnlyList<TorrentInfo>? torrentList = await _client.GetTorrentListAsync(new TorrentListQuery());
         if (torrentList is null)
+        {
+            throw new InvalidOperationException("qBittorrent returned no torrent list");
+        }
+
+        List<IDownloadItem> torrents = torrentList
+            .Where(x => !string.IsNullOrEmpty(x.Hash))
+            .Select(IDownloadItem (t) => new QBitItemWrapper(t, [], false))
+            .ToList();
+
+        ThrowIfTorrentListCollapsed(torrentList.Count, torrents.Count);
+
+        return torrents;
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyCollection<string>> GetRelativeFilePathsAsync(IDownloadItem item)
+    {
+        if (string.IsNullOrEmpty(item.DownloadId))
         {
             return [];
         }
 
-        return torrentList
-            .Where(x => !string.IsNullOrEmpty(x.Hash))
-            .Select(ITorrentItemWrapper (t) => new QBitItemWrapper(t, [], false))
-            .ToList();
+        IReadOnlyList<TorrentContent>? files = await _client.GetTorrentContentsAsync(item.DownloadId);
+        return files?.Select(f => f.Name).Where(name => !string.IsNullOrEmpty(name)).ToList() ?? [];
     }
 
     /// <inheritdoc/>
-    public override Task<IReadOnlyList<string>> GetClaimedPathsAsync(IReadOnlyList<ITorrentItemWrapper> torrents) =>
-        BuildClaimedPathsAsync(torrents, async torrent =>
-        {
-            if (string.IsNullOrEmpty(torrent.Hash))
-            {
-                return [];
-            }
-
-            IReadOnlyList<TorrentContent>? files = await _client.GetTorrentContentsAsync(torrent.Hash);
-            return files?.Select(f => f.Name).Where(name => !string.IsNullOrEmpty(name)).ToList() ?? [];
-        });
-
-    /// <inheritdoc/>
-    public override List<ITorrentItemWrapper>? FilterDownloadsToBeCleanedAsync(List<ITorrentItemWrapper>? downloads, List<ISeedingRule> seedingRules) =>
+    public List<ITorrentItemWrapper>? FilterDownloadsToBeCleaned(List<ITorrentItemWrapper>? downloads, List<ISeedingRule> seedingRules) =>
         downloads
-            ?.Where(x => !string.IsNullOrEmpty(x.Hash))
+            ?.Where(x => !string.IsNullOrEmpty(x.DownloadId))
             .Where(x => seedingRules.Any(rule => rule.Categories.Any(cat => cat.Equals(x.Category, StringComparison.OrdinalIgnoreCase))))
             .ToList();
 
     /// <inheritdoc/>
-    public override List<ITorrentItemWrapper>? FilterDownloadsToChangeCategoryAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig)
+    public List<ITorrentItemWrapper>? FilterDownloadsToChangeCategory(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig)
     {
         return downloads
-            ?.Where(x => !string.IsNullOrEmpty(x.Hash))
+            ?.Where(x => !string.IsNullOrEmpty(x.DownloadId))
             .Where(x => unlinkedConfig.Categories.Any(cat => cat.Equals(x.Category, StringComparison.InvariantCultureIgnoreCase)))
             .Where(x =>
             {
@@ -88,12 +98,25 @@ public partial class QBitService
     }
 
     /// <inheritdoc/>
-    public override async Task DeleteDownload(ITorrentItemWrapper torrent, bool deleteSourceFiles)
+    public override async Task DeleteDownload(IDownloadItem item, bool deleteSourceFiles)
     {
-        await _client.DeleteAsync([torrent.Hash], deleteSourceFiles);
+        await _client.DeleteAsync([item.DownloadId], deleteSourceFiles);
     }
 
-    public override async Task CreateCategoryAsync(string name)
+    /// <inheritdoc/>
+    public async Task StopDownload(IDownloadItem item)
+    {
+        await _client.PauseAsync([item.DownloadId]);
+    }
+
+    /// <inheritdoc cref="IErrorRecoveryCapable.ResumeDownload"/>
+    public async Task ResumeDownload(IDownloadItem item)
+    {
+        await _client.ResumeAsync([item.DownloadId]);
+    }
+
+    /// <inheritdoc/>
+    public async Task CreateCategoryAsync(string name)
     {
         IReadOnlyDictionary<string, Category>? existingCategories = await _client.GetCategoriesAsync();
 
@@ -102,118 +125,60 @@ public partial class QBitService
             return;
         }
 
-        _logger.LogDebug("Creating category {name}", name);
+        _logger.LogDebug("Creating category {Name}", name);
 
         await _dryRunInterceptor.InterceptAsync(() => CreateCategory(name));
     }
 
-    public override async Task ChangeCategoryForNoHardLinksAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig)
+    /// <inheritdoc/>
+    public async Task<IEnumerable<(string FilePath, HardLinkScanAction Action)>?> GetHardLinkScanItemsAsync(ITorrentItemWrapper torrent)
     {
-        if (downloads?.Count is null or 0)
+        QBitItemWrapper qBitTorrent = (QBitItemWrapper)torrent;
+        IReadOnlyList<TorrentContent>? files = await _client.GetTorrentContentsAsync(qBitTorrent.DownloadId);
+
+        if (files is null)
         {
-            return;
+            _logger.LogDebug("failed to find files for {Name}", qBitTorrent.Name);
+            return null;
         }
 
-        foreach (QBitItemWrapper torrent in downloads.Cast<QBitItemWrapper>())
+        IEnumerable<(string FilePath, HardLinkScanAction Action)> BuildScanItems()
         {
-            if (string.IsNullOrEmpty(torrent.Name) || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.Category))
-            {
-                continue;
-            }
-
-            IReadOnlyList<TorrentContent>? files = await _client.GetTorrentContentsAsync(torrent.Hash);
-
-            if (files is null)
-            {
-                _logger.LogDebug("failed to find files for {name}", torrent.Name);
-                continue;
-            }
-
-            ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-            ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-            SetDownloadClientContext();
-            bool hasHardlinks = false;
-            bool hasErrors = false;
-
             foreach (TorrentContent file in files)
             {
                 if (!file.Index.HasValue)
                 {
-                    _logger.LogDebug("skip | file index is null for {name}", torrent.Name);
-                    hasHardlinks = true;
-                    break;
+                    _logger.LogDebug("skip | file index is null for {Name}", qBitTorrent.Name);
+                    yield return (string.Empty, HardLinkScanAction.TreatAsLinked);
+                    yield break;
                 }
 
                 string filePath = PathHelper.NormalizeAndRemap(
-                    Path.Combine(torrent.Info.SavePath, file.Name),
+                    Path.Combine(qBitTorrent.Info.SavePath, file.Name),
                     _downloadClientConfig.DownloadDirectorySource,
                     _downloadClientConfig.DownloadDirectoryTarget);
 
-                if (file.Priority is TorrentContentPriority.Skip)
-                {
-                    _logger.LogDebug("skip | file is not downloaded | {file}", filePath);
-                    continue;
-                }
-
-                long hardlinkCount = _hardLinkFileService.GetHardLinkCount(filePath, unlinkedConfig.IgnoredRootDirs.Count > 0);
-
-                if (hardlinkCount < 0)
-                {
-                    _logger.LogError("skip | file does not exist or insufficient permissions | {file}", filePath);
-                    hasErrors = true;
-                    break;
-                }
-
-                if (hardlinkCount > 0)
-                {
-                    hasHardlinks = true;
-                    break;
-                }
-            }
-
-            if (hasErrors)
-            {
-                continue;
-            }
-
-            if (hasHardlinks)
-            {
-                _logger.LogDebug("skip | download has hardlinks | {name}", torrent.Name);
-                continue;
-            }
-
-            await _dryRunInterceptor.InterceptAsync(() => ChangeCategory(torrent.Hash, unlinkedConfig.TargetCategory, unlinkedConfig.UseTag));
-
-            await _eventPublisher.PublishCategoryChanged(torrent.Category, unlinkedConfig.TargetCategory, unlinkedConfig.UseTag);
-
-            if (unlinkedConfig.UseTag)
-            {
-                _logger.LogInformation("tag added for {name}", torrent.Name);
-            }
-            else
-            {
-                _logger.LogInformation("category changed for {name}", torrent.Name);
-                torrent.Category = unlinkedConfig.TargetCategory;
+                yield return (filePath, file.Priority is TorrentContentPriority.Skip
+                    ? HardLinkScanAction.SkipUnwanted
+                    : HardLinkScanAction.CheckHardLinks);
             }
         }
+
+        return BuildScanItems();
     }
 
     /// <inheritdoc/>
-    public override async Task ChangeTorrentCategoryAsync(ITorrentItemWrapper torrent, string targetCategory, bool useTag)
+    public async Task ChangeCategoryInClientAsync(ITorrentItemWrapper torrent, string targetCategory, bool useTag)
     {
-        ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-        ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-        SetDownloadClientContext();
+        await ChangeCategory(torrent.DownloadId, targetCategory, useTag);
 
-        string currentCategory = torrent.Category ?? string.Empty;
-
-        await _dryRunInterceptor.InterceptAsync(() => ChangeCategory(torrent.Hash, targetCategory, useTag));
-
-        await _eventPublisher.PublishCategoryChanged(currentCategory, targetCategory, useTag);
-
-        if (!useTag)
+        // Later cleanup steps in this run reuse the wrapper, so it must hold the tag now in the client.
+        if (useTag && torrent is QBitItemWrapper qBitTorrent)
         {
-            torrent.Category = targetCategory;
+            qBitTorrent.Info.Tags = qBitTorrent.Tags
+                .Append(targetCategory)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
     }
 

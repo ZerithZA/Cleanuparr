@@ -14,4 +14,15 @@ public enum EventType
     DownloadMarkedForDeletion,
     SearchTriggered,
     StrikeReset,
+    ForceImported,
+    DownloadStopped,
+    ErroredStrike,
+    SeekerCycleCompleted,
+    OrphanedFileMoved,
+    OrphanedFilePurged,
+
+    /// <summary>
+    /// Text this build does not know.
+    /// </summary>
+    Unknown = EnumSentinel.UnknownValue,
 }

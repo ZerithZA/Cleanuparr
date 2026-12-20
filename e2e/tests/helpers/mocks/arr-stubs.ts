@@ -76,6 +76,30 @@ export function arrRawQueueStub(body: string): Mapping {
   };
 }
 
+/** Same as {@link arrRawQueueStub}, but scoped to one `page` query value, for multi-page queue tests. */
+export function arrRawQueuePageStub(page: number, body: string): Mapping {
+  return {
+    request: {
+      method: 'GET',
+      urlPath: '/api/v3/queue',
+      queryParameters: { page: { equalTo: String(page) } },
+    },
+    response: {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    },
+  };
+}
+
+/** Accepts a queue item removal, so Cleanuparr records it as done and emits its event. */
+export function arrQueueDeleteStub(): Mapping {
+  return {
+    request: { method: 'DELETE', urlPathPattern: '/api/v3/queue/.*' },
+    response: { status: 200, jsonBody: {} },
+  };
+}
+
 export function arrQueueStub(records: QueueRecord[]): Mapping {
   return {
     request: { method: 'GET', urlPath: '/api/v3/queue' },
@@ -91,6 +115,34 @@ export function arrQueueStub(records: QueueRecord[]): Mapping {
   };
 }
 
+/** Answers every unstubbed arr request with an empty 200, lowest priority. */
+export function arrCatchAllMapping(): Mapping {
+  return {
+    request: { method: 'ANY', urlPathPattern: '/api/v[0-9]+/.*' },
+    response: { status: 200, jsonBody: {} },
+    priority: 100,
+  };
+}
+
+export interface DeleteCall {
+  id: number;
+  removeFromClient: boolean;
+  blocklist: boolean;
+}
+
+/** Reads the queue DELETE calls an arr stub recorded, decoded from the request's query string. */
+export async function readDeletes(arr: WireMockClient): Promise<DeleteCall[]> {
+  const reqs = await arr.findRequests({ method: 'DELETE', urlPattern: '/api/v3/queue/.*' });
+  return reqs.map((r) => {
+    const parsed = new URL(`http://stub${r.url}`);
+    return {
+      id: Number(parsed.pathname.split('/').pop()),
+      removeFromClient: parsed.searchParams.get('removeFromClient') === 'true',
+      blocklist: parsed.searchParams.get('blocklist') === 'true',
+    };
+  });
+}
+
 export function arrCommandTriggerStub(commandId = 1): Mapping {
   return {
     request: { method: 'POST', urlPath: '/api/v3/command' },
@@ -98,6 +150,19 @@ export function arrCommandTriggerStub(commandId = 1): Mapping {
       status: 201,
       jsonBody: { id: commandId, name: 'AutomaticSearch', status: 'queued' },
     },
+  };
+}
+
+/** Refuses a ManualImport the way an arr does when it will not accept the payload. */
+export function arrManualImportRefusedStub(status = 400): Mapping {
+  return {
+    request: {
+      method: 'POST',
+      urlPath: '/api/v3/command',
+      bodyPatterns: [{ matchesJsonPath: "$[?(@.Name == 'ManualImport')]" }],
+    },
+    response: { status, jsonBody: { message: 'Invalid request' } },
+    priority: 1,
   };
 }
 
@@ -153,6 +218,17 @@ export function arrMoviesStub(movies: SearchableMovie[]): Mapping {
   };
 }
 
+/** Serves one page of a Radarr wanted list. */
+export function arrWantedStub(kind: 'missing' | 'cutoff', records: Array<{ id: number }>): Mapping {
+  return {
+    request: { method: 'GET', urlPath: `/api/v3/wanted/${kind}` },
+    response: {
+      status: 200,
+      jsonBody: { page: 1, pageSize: records.length, totalRecords: records.length, records },
+    },
+  };
+}
+
 export function arrQualityProfilesStub(): Mapping {
   return {
     request: { method: 'GET', urlPath: '/api/v3/qualityprofile' },
@@ -174,11 +250,43 @@ export function arrCustomFormatsStub(): Mapping {
   };
 }
 
+/** Serves the files an arr found for a download, with the reasons it refuses to import them. */
+export function arrManualImportStub(downloadId: string, candidates: Array<Record<string, unknown>>): Mapping {
+  return {
+    request: {
+      method: 'GET',
+      urlPath: '/api/v3/manualimport',
+      queryParameters: { downloadId: { equalTo: downloadId } },
+    },
+    response: { status: 200, jsonBody: candidates },
+  };
+}
+
+/**
+ * Serves the count of imports the arr recorded for a download, which is how a force import is confirmed.
+ *
+ * Zero is an arr that imported nothing.
+ */
+export function arrHistoryStub(totalRecords = 0, downloadId?: string): Mapping {
+  return {
+    request: {
+      method: 'GET',
+      urlPath: '/api/v3/history',
+      ...(downloadId ? { queryParameters: { downloadId: { equalTo: downloadId } } } : {}),
+    },
+    response: {
+      status: 200,
+      jsonBody: { page: 1, pageSize: 1, totalRecords, records: [] },
+    },
+  };
+}
+
 export async function applyArrDefaults(arr: WireMockClient): Promise<void> {
   await arr.stubMany([
     arrHealthStub(),
     arrEmptyQueueStub(),
     arrTagsStub(),
     arrCustomFormatsStub(),
+    arrHistoryStub(),
   ]);
 }

@@ -1,4 +1,4 @@
-import { TorrentPrivacyType } from './enums';
+import { SeedingRuleAction, TorrentPrivacyType } from './enums';
 
 export interface SeedingRule {
   id?: string;
@@ -14,6 +14,7 @@ export interface SeedingRule {
   maxSeedTime: number;
   minSeeders?: number;
   maxInactiveDays?: number;
+  action: SeedingRuleAction;
   deleteSourceFiles: boolean;
 }
 
@@ -29,6 +30,7 @@ export interface DeadTorrentConfigModel {
   enabled: boolean;
   targetCategory: string;
   useTag: boolean;
+  ignoreSeeders: boolean;
   maxStrikes: number;
   categories: string[];
 }
@@ -61,24 +63,6 @@ export interface DownloadCleanerConfig {
   clients: ClientCleanerConfig[];
 }
 
-export function createDefaultSeedingRule(): SeedingRule {
-  return {
-    name: '',
-    categories: [],
-    trackerPatterns: [],
-    tagsAny: [],
-    tagsAll: [],
-    priority: 0,
-    privacyType: TorrentPrivacyType.Public,
-    maxRatio: -1,
-    minSeedTime: 0,
-    maxSeedTime: -1,
-    minSeeders: 0,
-    maxInactiveDays: -1,
-    deleteSourceFiles: true,
-  };
-}
-
 export function createDefaultUnlinkedConfig(): UnlinkedConfigModel {
   return {
     enabled: false,
@@ -94,6 +78,7 @@ export function createDefaultDeadTorrentConfig(): DeadTorrentConfigModel {
     enabled: false,
     targetCategory: 'cleanuparr-dead',
     useTag: false,
+    ignoreSeeders: true,
     maxStrikes: 0,
     categories: [],
   };

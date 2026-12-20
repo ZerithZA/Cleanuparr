@@ -1,8 +1,8 @@
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
 using Shouldly;
 using Xunit;
-using ValidationException = Cleanuparr.Domain.Exceptions.ValidationException;
 
 namespace Cleanuparr.Persistence.Tests.Models.Configuration.QueueCleaner;
 
@@ -84,7 +84,7 @@ public sealed class QueueCleanerConfigTests
             DownloadingMetadataMaxStrikes = maxStrikes
         };
 
-        var exception = Should.Throw<System.ComponentModel.DataAnnotations.ValidationException>(() => config.Validate());
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("the minimum value for downloading metadata max strikes must be 3");
     }
 
@@ -104,6 +104,61 @@ public sealed class QueueCleanerConfigTests
 
     #endregion
 
+    #region Validate - Errored Validation
+
+    [Fact]
+    public void Validate_WithZeroErroredMaxStrikes_DoesNotThrow()
+    {
+        QueueCleanerConfig config = new()
+        {
+            Errored = new ErroredConfig { MaxStrikes = 0 }
+        };
+
+        Should.NotThrow(() => config.Validate());
+    }
+
+    [Theory]
+    [InlineData((ushort)1)]
+    [InlineData((ushort)2)]
+    public void Validate_WithErroredMaxStrikesBetween1And2_ThrowsValidationException(ushort maxStrikes)
+    {
+        QueueCleanerConfig config = new()
+        {
+            Errored = new ErroredConfig { MaxStrikes = maxStrikes }
+        };
+
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
+        exception.Message.ShouldBe("the minimum value for errored max strikes must be 3");
+    }
+
+    [Theory]
+    [InlineData((ushort)3)]
+    [InlineData((ushort)5)]
+    [InlineData((ushort)100)]
+    public void Validate_WithValidErroredMaxStrikes_DoesNotThrow(ushort maxStrikes)
+    {
+        QueueCleanerConfig config = new()
+        {
+            Errored = new ErroredConfig { MaxStrikes = maxStrikes }
+        };
+
+        Should.NotThrow(() => config.Validate());
+    }
+
+    [Fact]
+    public void Validate_WithErroredDeletePrivateAndChangeCategory_ThrowsValidationException()
+    {
+        QueueCleanerConfig config = new()
+        {
+            Errored = new ErroredConfig { MaxStrikes = 3, DeletePrivate = true, ChangeCategory = true }
+        };
+
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
+        exception.Message.ShouldBe("Cannot enable both deletion and category changing");
+    }
+
+    #endregion
+
     #region Validate - FailedImport Validation
 
     [Fact]
@@ -117,7 +172,7 @@ public sealed class QueueCleanerConfigTests
             }
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("The minimum value for failed imports max strikes must be 3");
     }
 
@@ -136,7 +191,7 @@ public sealed class QueueCleanerConfigTests
             }
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("AI import confidence threshold must be between 50 and 100");
     }
 
@@ -155,7 +210,7 @@ public sealed class QueueCleanerConfigTests
             ]
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Rule name cannot be empty");
     }
 
@@ -171,7 +226,7 @@ public sealed class QueueCleanerConfigTests
             ]
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Duplicate stall rule names found");
     }
 
@@ -220,7 +275,7 @@ public sealed class QueueCleanerConfigTests
             ]
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Rule name cannot be empty");
     }
 
@@ -236,7 +291,7 @@ public sealed class QueueCleanerConfigTests
             ]
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Duplicate slow rule names found");
     }
 

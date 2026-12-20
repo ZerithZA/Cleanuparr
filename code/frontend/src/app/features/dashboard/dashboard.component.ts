@@ -4,6 +4,7 @@ import type { Observable } from 'rxjs';
 import { Router, RouterLink } from '@angular/router';
 import { DatePipe } from '@angular/common';
 import { NgIcon } from '@ng-icons/core';
+import { OUTCOMES } from '@shared/utils/outcome.util';
 import { CdkDragDrop, CdkDropList, CdkDrag, CdkDragHandle, moveItemInArray } from '@angular/cdk/drag-drop';
 import { PageHeaderComponent } from '@layout/page-header/page-header.component';
 import { CardComponent, ButtonComponent, BadgeComponent, SpinnerComponent } from '@ui';
@@ -12,12 +13,27 @@ import { EventsApi } from '@core/api/events.api';
 import { JobsApi } from '@core/api/jobs.api';
 import { GeneralConfigApi } from '@core/api/general-config.api';
 import { CfScoreApi, CfScoreStats, CfScoreUpgradesResponse } from '@core/api/cf-score.api';
+import { SystemStatusService } from '@core/services/system-status.service';
 import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
 import { ManualEvent } from '@core/models/event.models';
 import { JobType } from '@shared/models/enums';
 import { StatsCardComponent } from './stats-card/stats-card.component';
 import { mergeUnresolvedManualEvents } from './manual-events.util';
+import {
+  eventIcon,
+  eventMarkerClass,
+  eventSeverity,
+  eventTypeSeverity,
+  formatEventType,
+  manualEventSeverityClass,
+} from '@shared/utils/event-display.util';
+import { logIcon, logLevelLabel, logSeverity } from '@shared/utils/log-display.util';
+import { freshRowKeys } from '@shared/utils/fresh-rows.util';
+import { jobDisplayName, jobStatusSeverity } from '@shared/utils/job-display.util';
+import { formatStrikeType, strikeTypeSeverity } from '@shared/utils/strike-display.util';
+import { instanceTypeSeverity } from '@shared/utils/instance-display.util';
+import { ApiError } from '@core/interceptors/error.interceptor';
 
 const DASHBOARD_ROW_ORDER_KEY = 'dashboard-row-order';
 const DEFAULT_ROW_ORDER = ['strikes', 'logs-events', 'cf-scores', 'jobs'] as const;
@@ -55,6 +71,7 @@ export class DashboardComponent {
   private readonly toast = inject(ToastService);
   private readonly confirm = inject(ConfirmService);
   private readonly router = inject(Router);
+  private readonly systemStatus = inject(SystemStatusService);
 
   private static readonly MANUAL_PAGE_SIZE = 20;
   private static readonly MANUAL_REFILL_THRESHOLD = 3;
@@ -81,8 +98,8 @@ export class DashboardComponent {
   readonly showSupportSection = computed(() =>
     this.generalConfigResource.hasValue() ? this.generalConfigResource.value().displaySupportBanner : false,
   );
-  readonly cfScoreStats = computed(() => this.cfScoreStatsResource.value());
-  readonly cfScoreUpgrades = computed(() => this.cfScoreUpgradesResource.value().items);
+  readonly cfScoreStats = computed(() => this.cfScoreStatsResource.hasValue() ? this.cfScoreStatsResource.value() : null);
+  readonly cfScoreUpgrades = computed(() => this.cfScoreUpgradesResource.hasValue() ? this.cfScoreUpgradesResource.value().items : []);
 
   readonly rowOrder = signal<DashboardRowId[]>(this.loadOrder());
   readonly visibleRowOrder = computed(() => {
@@ -93,12 +110,16 @@ export class DashboardComponent {
   readonly recentStrikes = computed(() => this.hub.strikes().slice(0, 5));
   readonly recentLogs = computed(() => this.hub.logs().slice(0, 5));
   readonly recentEvents = computed(() => this.hub.events().slice(0, 5));
+  readonly freshLogs = freshRowKeys(() => this.recentLogs(), (log) => log);
+  readonly freshEventIds = freshRowKeys(() => this.recentEvents(), (event) => event.id);
 
   // Keyset-paged backlog of unresolved manual events (cursored by timestamp, loaded 20 at a time)
   private readonly loadedManualEvents = signal<ManualEvent[]>([]);
   private readonly totalUnresolvedManualEvents = signal(0);
   readonly hasMoreBacklog = signal(true);
   readonly loadingMoreManualEvents = signal(false);
+  private readonly backlogUnavailable = signal(false);
+  private readonly backlogLoaded = signal(false);
 
   // Merge live-pushed hub events with the keyset-paged backlog, newest first
   readonly unresolvedManualEvents = computed(() =>
@@ -111,6 +132,43 @@ export class DashboardComponent {
   readonly manualEventCount = computed(() =>
     Math.max(this.totalUnresolvedManualEvents(), this.unresolvedManualEvents().length)
   );
+
+  /** One sentence answering "is it protecting me?"; names the attention state instead of hiding it. */
+  readonly statusLine = computed(() => {
+    if (!this.connected()) {
+      return { tone: 'neutral', icon: 'tablerRefresh', text: 'Connecting to Cleanuparr...', link: null };
+    }
+    const count = this.manualEventCount();
+    if (count > 0) {
+      return {
+        tone: 'attention',
+        icon: 'tablerAlertTriangle',
+        text: count === 1 ? '1 action needs you.' : `${count} actions need you.`,
+        link: null,
+      };
+    }
+    if (this.backlogUnavailable()) {
+      return { tone: 'attention', icon: 'tablerAlertTriangle', text: 'Could not load pending actions.', link: null };
+    }
+    if (!this.backlogLoaded()) {
+      return { tone: 'neutral', icon: 'tablerRefresh', text: 'Checking pending actions...', link: null };
+    }
+    const cleaning = this.systemStatus.cleaningEnabled();
+    if (cleaning === null) {
+      return { tone: 'neutral', icon: 'tablerRefresh', text: 'Checking cleaner status...', link: null };
+    }
+    if (cleaning === false) {
+      return { tone: 'attention', icon: 'tablerAlertTriangle', text: 'No cleaning jobs are enabled. Nothing is being checked.', link: { route: '/settings/queue-cleaner', label: 'Set up Queue Cleaner' } };
+    }
+    const dryRun = this.systemStatus.dryRun();
+    if (dryRun === null) {
+      return { tone: 'neutral', icon: 'tablerRefresh', text: 'Checking dry run status...', link: null };
+    }
+    if (dryRun) {
+      return { tone: 'neutral', icon: 'tablerFlask', text: 'Dry run is on. Cleanuparr is watching but deleting nothing.', link: null };
+    }
+    return { tone: 'good', icon: OUTCOMES.kept.icon, text: 'Cleanuparr is protecting your library. Nothing needs you.', link: null };
+  });
 
   readonly currentManualEvent = computed(() => {
     const events = this.unresolvedManualEvents();
@@ -167,6 +225,8 @@ export class DashboardComponent {
           this.loadedManualEvents.update((cur) => [...cur, ...newItems]);
           if (initial) {
             this.totalUnresolvedManualEvents.set(res.totalCount);
+            this.backlogUnavailable.set(false);
+            this.backlogLoaded.set(true);
           }
           this.hasMoreBacklog.set(res.items.length === DashboardComponent.MANUAL_PAGE_SIZE && newItems.length > 0);
           const maxIdx = this.unresolvedManualEvents().length - 1;
@@ -176,9 +236,13 @@ export class DashboardComponent {
           this.loadingMoreManualEvents.set(false);
           after?.();
         },
-        error: () => {
+        error: (err: ApiError) => {
           this.loadingMoreManualEvents.set(false);
-          this.toast.error('Failed to load more events');
+          if (initial) {
+            this.backlogUnavailable.set(true);
+            this.backlogLoaded.set(true);
+          }
+          this.toast.error(`Failed to load more events: ${err.message}`);
         },
       });
   }
@@ -199,7 +263,7 @@ export class DashboardComponent {
         }
         this.toast.success('Event dismissed');
       },
-      error: () => this.toast.error('Failed to dismiss event'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
@@ -221,73 +285,30 @@ export class DashboardComponent {
         this.hasMoreBacklog.set(false);
         this.toast.success(`Dismissed ${res.resolvedCount} events`);
       },
-      error: () => this.toast.error('Failed to dismiss events'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
   triggerJob(jobType: string): void {
     this.jobsApi.trigger(jobType as JobType).subscribe({
       next: () => this.toast.success(`${this.jobDisplayName(jobType)} triggered`),
-      error: () => this.toast.error(`Failed to trigger ${this.jobDisplayName(jobType)}`),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
   // Log helpers
-  logSeverity(level: string): 'error' | 'warning' | 'info' | 'success' | 'default' {
-    const l = level.toLowerCase();
-    if (l === 'error' || l === 'fatal' || l === 'critical') return 'error';
-    if (l === 'warning') return 'warning';
-    if (l === 'information' || l === 'info') return 'info';
-    if (l === 'debug' || l === 'trace' || l === 'verbose') return 'success';
-    return 'default';
-  }
+  readonly logSeverity = logSeverity;
 
-  logBadgeSeverity(level: string): 'error' | 'warning' | 'info' | 'success' | 'default' {
-    return this.logSeverity(level);
-  }
-
-  logLevelLabel(level: string): string {
-    const l = level.toLowerCase();
-    if (l === 'information') return 'Info';
-    return level.charAt(0).toUpperCase() + level.slice(1).toLowerCase();
-  }
+  readonly logLevelLabel = logLevelLabel;
 
   // Event helpers
-  eventMarkerClass(eventType: string, severity: string): string {
-    const t = eventType.toLowerCase();
-    if (t === 'strikereset') {
-      return 'success';
-    }
-    if (t.includes('strike')) {
-      const s = severity.toLowerCase();
-      if (s === 'error') return 'error';
-      if (s === 'warning') return 'warning';
-      return 'warning'; // strikes default to yellow/amber
-    }
-    return this.eventSeverity(severity);
-  }
+  readonly eventMarkerClass = eventMarkerClass;
 
-  eventTypeSeverity(eventType: string): 'error' | 'warning' | 'info' | 'success' | 'default' {
-    const t = eventType.toLowerCase();
-    if (t === 'strikereset') return 'success';
-    if (t === 'failedimportstrike' || t === 'queueitemdeleted') return 'error';
-    if (t === 'stalledstrike' || t === 'downloadmarkedfordeletion') return 'warning';
-    if (t === 'downloadcleaned') return 'success';
-    if (t.includes('strike') || t === 'categorychanged') return 'info';
-    return 'default';
-  }
+  readonly eventTypeSeverity = eventTypeSeverity;
 
-  eventSeverity(severity: string): 'error' | 'warning' | 'info' | 'default' {
-    const s = severity.toLowerCase();
-    if (s === 'error') return 'error';
-    if (s === 'warning' || s === 'important') return 'warning';
-    if (s === 'information' || s === 'info') return 'info';
-    return 'default';
-  }
+  readonly eventSeverity = eventSeverity;
 
-  formatEventType(eventType: string): string {
-    return eventType.replace(/([A-Z])/g, ' $1').trim();
-  }
+  readonly formatEventType = formatEventType;
 
   getDownloadName(event: { itemTitle?: string }): string | null {
     return event.itemTitle || null;
@@ -298,52 +319,16 @@ export class DashboardComponent {
   }
 
   // Timeline icon helpers
-  logIcon(level: string): string {
-    const l = level.toLowerCase();
-    if (l === 'error' || l === 'fatal' || l === 'critical') return 'tablerCircleX';
-    if (l === 'warning') return 'tablerAlertTriangle';
-    if (l === 'information' || l === 'info') return 'tablerInfoCircle';
-    if (l === 'debug' || l === 'trace' || l === 'verbose') return 'tablerCode';
-    return 'tablerCircle';
-  }
+  readonly logIcon = logIcon;
 
-  eventIcon(eventType: string): string {
-    const t = eventType.toLowerCase();
-    if (t === 'strikereset') return 'tablerHistory';
-    if (t.includes('strike')) return 'tablerBolt';
-    if (t === 'downloadcleaned') return 'tablerDownload';
-    if (t === 'queueitemdeleted') return 'tablerTrash';
-    if (t === 'categorychanged') return 'tablerTag';
-    return 'tablerCircle';
-  }
+  readonly eventIcon = eventIcon;
 
   // Job helpers
-  jobDisplayName(jobType: string): string {
-    switch (jobType) {
-      case 'QueueCleaner': return 'Queue Cleaner';
-      case 'MalwareBlocker': return 'Malware Blocker';
-      case 'DownloadCleaner': return 'Download Cleaner';
-      case 'BlacklistSynchronizer': return 'Blacklist Sync';
-      default: return jobType;
-    }
-  }
+  readonly jobDisplayName = jobDisplayName;
 
-  jobStatusSeverity(status: string): 'success' | 'warning' | 'error' | 'info' | 'default' {
-    const s = status.toLowerCase();
-    if (s === 'running') return 'info';
-    if (s === 'complete' || s === 'scheduled') return 'success';
-    if (s === 'error') return 'error';
-    if (s === 'paused') return 'warning';
-    return 'default';
-  }
+  readonly jobStatusSeverity = jobStatusSeverity;
 
-  manualEventSeverityClass(severity: string): string {
-    const s = severity.toLowerCase();
-    if (s === 'error') return 'manual-event--error';
-    if (s === 'warning') return 'manual-event--warning';
-    if (s === 'important') return 'manual-event--important';
-    return 'manual-event--info';
-  }
+  readonly manualEventSeverityClass = manualEventSeverityClass;
 
   processManualEventMessage(message: string): string {
     if (!message) return '';
@@ -376,10 +361,6 @@ export class DashboardComponent {
     return details;
   }
 
-  navigateTo(path: string): void {
-    this.router.navigate([path]);
-  }
-
   private loadOrder(): DashboardRowId[] {
     try {
       const saved = localStorage.getItem(DASHBOARD_ROW_ORDER_KEY);
@@ -408,21 +389,9 @@ export class DashboardComponent {
   }
 
   // Strike helpers
-  strikeTypeSeverity(type: string): 'error' | 'warning' | 'info' | 'default' {
-    const t = type.toLowerCase();
-    if (t === 'failedimport') return 'error';
-    if (t === 'stalled') return 'warning';
-    if (t === 'slowspeed' || t === 'slowtime') return 'info';
-    return 'default';
-  }
+  readonly strikeTypeSeverity = strikeTypeSeverity;
 
-  formatStrikeType(type: string): string {
-    return type.replace(/([A-Z])/g, ' $1').trim();
-  }
+  readonly formatStrikeType = formatStrikeType;
 
-  instanceTypeSeverity(type: string): 'info' | 'warning' | 'default' {
-    if (type === 'Radarr') return 'warning';
-    if (type === 'Sonarr') return 'info';
-    return 'default';
-  }
+  readonly instanceTypeSeverity = instanceTypeSeverity;
 }

@@ -1,3 +1,4 @@
+using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.DownloadClient.Transmission;
 using Shouldly;
 using Transmission.API.RPC.Entity;
@@ -23,7 +24,7 @@ public class TransmissionItemWrapperTests
         var wrapper = new TransmissionItemWrapper(torrentInfo);
 
         // Act
-        var result = wrapper.Hash;
+        var result = wrapper.DownloadId;
 
         // Assert
         result.ShouldBe(expectedHash);
@@ -37,7 +38,7 @@ public class TransmissionItemWrapperTests
         var wrapper = new TransmissionItemWrapper(torrentInfo);
 
         // Act
-        var result = wrapper.Hash;
+        var result = wrapper.DownloadId;
 
         // Assert
         result.ShouldBe(string.Empty);
@@ -203,6 +204,41 @@ public class TransmissionItemWrapperTests
 
         // Assert
         result.ShouldBe(expected);
+    }
+
+    [Theory]
+    [InlineData(3, true)]
+    [InlineData(0, false)]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(null, false)]
+    public void IsErrored_ReturnsCorrectValue(int? error, bool expected)
+    {
+        // Arrange
+        var torrentInfo = new TorrentInfo { Error = error };
+        var wrapper = new TransmissionItemWrapper(torrentInfo);
+
+        // Act
+        var result = wrapper.IsErrored();
+
+        // Assert
+        result.ShouldBe(expected);
+    }
+
+    [Fact]
+    public void ErrorMessage_ReturnsErrorString()
+    {
+        // Arrange
+        // The text Transmission 4.0.6 returns for error 3 when the data is gone.
+        var expectedMessage = "No data found! Ensure your drives are connected or use \"Set Location\".";
+        var torrentInfo = new TorrentInfo { Error = 3, ErrorString = expectedMessage };
+        var wrapper = new TransmissionItemWrapper(torrentInfo);
+
+        // Act
+        var result = wrapper.ErrorMessage;
+
+        // Assert
+        result.ShouldBe(expectedMessage);
     }
 
     [Fact]
@@ -508,5 +544,250 @@ public class TransmissionItemWrapperTests
 
         // Assert
         result.ShouldBeFalse();
+    }
+
+    // TrackerHealth property tests
+    [Fact]
+    public void TrackerHealth_WithNullTrackerStats_ReturnsUnsupported()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new() { TrackerStats = null };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unsupported);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithEmptyTrackerStats_ReturnsUnsupported()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new() { TrackerStats = Array.Empty<TransmissionTorrentTrackerStats>() };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unsupported);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithSuccessfulAnnounce_ReturnsWorking()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new() { HasAnnounced = true, LastAnnounceSucceeded = true },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Working);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithAllAnnouncesFailedAndUnregisteredResult_ReturnsUnregistered()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new()
+                {
+                    HasAnnounced = true,
+                    LastAnnounceSucceeded = false,
+                    LastAnnounceResult = "Unregistered torrent",
+                },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unregistered);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithAllAnnouncesFailedAndOutageResult_ReturnsInconclusive()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new()
+                {
+                    HasAnnounced = true,
+                    LastAnnounceSucceeded = false,
+                    LastAnnounceResult = "Connection timed out",
+                },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Inconclusive);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithAnnounceInFlight_ReturnsInconclusive()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new()
+                {
+                    AnnounceState = 3,
+                    HasAnnounced = true,
+                    LastAnnounceSucceeded = false,
+                    LastAnnounceResult = "Unregistered torrent",
+                },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Inconclusive);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithTrackerThatNeverAnnounced_ReturnsInconclusive()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new() { HasAnnounced = false, LastAnnounceSucceeded = false },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Inconclusive);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithOnlyBackupTrackers_ReturnsUnsupported()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new()
+                {
+                    IsBackup = true,
+                    HasAnnounced = true,
+                    LastAnnounceSucceeded = false,
+                    LastAnnounceResult = "Unregistered torrent",
+                },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unsupported);
+    }
+
+    [Fact]
+    public void AddedOn_ReturnsCorrectValue()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new() { AddedDate = 1700000000L };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        DateTimeOffset? result = wrapper.AddedOn;
+
+        // Assert
+        result.ShouldBe(DateTimeOffset.FromUnixTimeSeconds(1700000000L));
+    }
+
+    [Fact]
+    public void TrackerHealth_WhenAnnouncedWithoutADefiniteResult_ReturnsUnsupported()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new()
+                {
+                    IsBackup = false,
+                    AnnounceState = 1,
+                    HasAnnounced = true,
+                    LastAnnounceSucceeded = null,
+                },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Unsupported);
+    }
+
+    [Fact]
+    public void TrackerHealth_WithUnknownAnnounceHistory_ReturnsInconclusive()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new()
+        {
+            TrackerStats =
+            [
+                new() { HasAnnounced = null, LastAnnounceSucceeded = null },
+            ],
+        };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        TrackerHealth result = wrapper.TrackerHealth;
+
+        // Assert
+        result.ShouldBe(TrackerHealth.Inconclusive);
+    }
+
+    [Fact]
+    public void AddedOn_WhenNull_ReturnsNull()
+    {
+        // Arrange
+        TorrentInfo torrentInfo = new() { AddedDate = null };
+        TransmissionItemWrapper wrapper = new(torrentInfo);
+
+        // Act
+        DateTimeOffset? result = wrapper.AddedOn;
+
+        // Assert
+        result.ShouldBeNull();
     }
 }

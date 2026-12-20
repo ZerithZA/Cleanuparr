@@ -1,13 +1,13 @@
 import { Component, ChangeDetectionStrategy, inject, signal, computed, effect, untracked } from '@angular/core';
-import { rxResource } from '@angular/core/rxjs-interop';
-import { form, min, max, FormField } from '@angular/forms/signals';
+import { form, applyWhen, min, max, required, validate, FormField } from '@angular/forms/signals';
 import { DatePipe } from '@angular/common';
+import { NgIcon } from '@ng-icons/core';
 import { PageHeaderComponent } from '@layout/page-header/page-header.component';
 import {
   CardComponent, ButtonComponent, ToggleComponent,
-  SelectComponent, ChipInputComponent, NumberInputComponent,
-  EmptyStateComponent, LoadingStateComponent, BadgeComponent,
-  type SelectOption, type BadgeSeverity,
+  SelectComponent, ChipInputComponent, NumberInputComponent, TimeInputComponent,
+  EmptyStateComponent, LoadingStateComponent, BadgeComponent, NewBadgeComponent,
+  type SelectOption,
 } from '@ui';
 import { SeekerApi } from '@core/api/seeker.api';
 import { ToastService } from '@core/services/toast.service';
@@ -15,8 +15,10 @@ import { ConfirmService } from '@core/services/confirm.service';
 import { UpdateSeekerConfig } from '@shared/models/seeker-config.model';
 import { HasPendingChanges } from '@core/guards/pending-changes.guard';
 import { ApiError } from '@core/interceptors/error.interceptor';
-import { DeferredLoader } from '@shared/utils/loading.util';
-import { SelectionStrategy } from '@shared/models/enums';
+import { createSettingsResource } from '@shared/utils/settings-resource.util';
+import { createDirtyTracker, SAVED_FLASH_MS } from '@shared/utils/dirty-tracker.util';
+import { RadarrReleaseGate, SelectionStrategy, SonarrSearchMode } from '@shared/models/enums';
+import { instanceTypeSeverity } from '@shared/utils/instance-display.util';
 
 const INTERVAL_OPTIONS: SelectOption[] = [
   { label: '2 minutes', value: 2 },
@@ -43,15 +45,28 @@ const STRATEGY_OPTIONS: SelectOption[] = [
   { label: 'Newest First', value: SelectionStrategy.NewestFirst },
   { label: 'Newest Weighted', value: SelectionStrategy.NewestWeighted },
   { label: 'Random', value: SelectionStrategy.Random },
+  { label: 'Custom Format Gap Weighted', value: SelectionStrategy.CustomFormatGapWeighted },
+];
+
+const SONARR_SEARCH_MODE_OPTIONS: SelectOption[] = [
+  { label: 'Auto', value: SonarrSearchMode.Auto },
+  { label: 'Season', value: SonarrSearchMode.Season },
+  { label: 'Episode', value: SonarrSearchMode.Episode },
+];
+
+const RADARR_RELEASE_GATE_OPTIONS: SelectOption[] = [
+  { label: 'Release dates', value: RadarrReleaseGate.ReleaseDate },
+  { label: 'Follow Radarr availability', value: RadarrReleaseGate.ArrAvailability },
 ];
 
 const STRATEGY_DESCRIPTIONS: Record<SelectionStrategy, string> = {
   [SelectionStrategy.BalancedWeighted]: 'Prioritizes items that are both newly added and haven\'t been searched recently. Good default for most libraries.',
-  [SelectionStrategy.OldestSearchFirst]: 'Works through your library in order, starting with items that haven\'t been searched the longest. Guarantees every item gets covered.',
+  [SelectionStrategy.OldestSearchFirst]: 'Picks the items Sonarr or Radarr searched longest ago, never-searched items first. Manual searches and other tools count too.',
   [SelectionStrategy.OldestSearchWeighted]: 'Favors items that haven\'t been searched recently, but still gives other items a chance.',
   [SelectionStrategy.NewestFirst]: 'Always picks the most recently added items first. Best for keeping new additions up to date quickly.',
   [SelectionStrategy.NewestWeighted]: 'Favors recently added items, but still gives older items a chance.',
   [SelectionStrategy.Random]: 'Every item has an equal chance of being picked. No prioritization.',
+  [SelectionStrategy.CustomFormatGapWeighted]: 'Favors items furthest below their custom format cutoff, while still rotating through items that were searched long ago. Instances without custom format scores use Balanced Weighted.',
 };
 
 interface SeekerFormModel {
@@ -61,21 +76,34 @@ interface SeekerFormModel {
   selectionStrategy: SelectionStrategy;
   useRoundRobin: boolean;
   postReleaseGraceHours: number | null;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
 }
 
 interface InstanceState {
   arrInstanceId: string;
   instanceName: string;
   instanceType: string;
+  instanceVersion: number;
   enabled: boolean;
   skipTags: string[];
+  includeTags: string[];
   lastProcessedAt?: string;
   arrInstanceEnabled: boolean;
   activeDownloadLimit: number;
+  ignoreStruckDownloads: boolean;
+  recentGrabWindowHours: number;
+  restUnitsEnabled: boolean;
+  restMaxDays: number;
   minCycleTimeDays: number;
   monitoredOnly: boolean;
   useCutoff: boolean;
+  readsCustomFormatScores: boolean;
+  choosesMonitoredOnly: boolean;
   useCustomFormatScore: boolean;
+  sonarrSearchMode: SonarrSearchMode;
+  radarrReleaseGate: RadarrReleaseGate;
 }
 
 @Component({
@@ -83,8 +111,8 @@ interface InstanceState {
   standalone: true,
   imports: [
     PageHeaderComponent, CardComponent, ButtonComponent,
-    ToggleComponent, SelectComponent, ChipInputComponent, NumberInputComponent,
-    EmptyStateComponent, LoadingStateComponent, BadgeComponent, DatePipe, FormField,
+    ToggleComponent, SelectComponent, ChipInputComponent, NumberInputComponent, TimeInputComponent,
+    EmptyStateComponent, LoadingStateComponent, BadgeComponent, NewBadgeComponent, DatePipe, FormField, NgIcon,
   ],
   templateUrl: './seeker.component.html',
   styleUrl: './seeker.component.scss',
@@ -95,16 +123,18 @@ export class SeekerComponent implements HasPendingChanges {
   private readonly toast = inject(ToastService);
   private readonly confirm = inject(ConfirmService);
 
-  private readonly savedSnapshot = signal('');
-
-  private readonly configResource = rxResource({
-    stream: () => this.api.getConfig(),
+  private readonly settings = createSettingsResource({
+    load: () => this.api.getConfig(),
+    errorMessage: 'Failed to load seeker settings',
   });
+  private readonly configResource = this.settings.resource;
 
   readonly intervalOptions = INTERVAL_OPTIONS;
   readonly strategyOptions = STRATEGY_OPTIONS;
-  readonly loader = new DeferredLoader();
-  readonly loadError = computed(() => !!this.configResource.error());
+  readonly sonarrSearchModeOptions = SONARR_SEARCH_MODE_OPTIONS;
+  readonly radarrReleaseGateOptions = RADARR_RELEASE_GATE_OPTIONS;
+  readonly loader = this.settings.loader;
+  readonly loadError = this.settings.loadError;
   readonly saving = signal(false);
   readonly saved = signal(false);
 
@@ -117,12 +147,32 @@ export class SeekerComponent implements HasPendingChanges {
     selectionStrategy: SelectionStrategy.BalancedWeighted,
     useRoundRobin: true,
     postReleaseGraceHours: 6,
+    quietHoursEnabled: false,
+    quietHoursStart: '23:00',
+    quietHoursEnd: '07:00',
   });
 
   readonly seekerForm = form(this.model, (p) => {
-    min(p.postReleaseGraceHours, 0);
-    max(p.postReleaseGraceHours, 72);
+    applyWhen(p.postReleaseGraceHours, () => this.proactiveSearchVisible(), (grace) => {
+      min(grace, 0);
+      max(grace, 72);
+    });
+    required(p.quietHoursStart, { when: () => this.quietHoursVisible(), message: 'Start time is required' });
+    required(p.quietHoursEnd, { when: () => this.quietHoursVisible(), message: 'End time is required' });
+    validate(p.quietHoursEnd, ({ valueOf }) =>
+      this.quietHoursVisible() && valueOf(p.quietHoursStart) === valueOf(p.quietHoursEnd)
+        ? { kind: 'sameTime', message: 'Start and end must differ' }
+        : undefined);
   });
+
+  private proactiveSearchVisible(): boolean {
+    const m: SeekerFormModel = this.model();
+    return m.searchEnabled && m.proactiveSearchEnabled;
+  }
+
+  private quietHoursVisible(): boolean {
+    return this.proactiveSearchVisible() && this.model().quietHoursEnabled;
+  }
 
   readonly instances = signal<InstanceState[]>([]);
 
@@ -136,6 +186,13 @@ export class SeekerComponent implements HasPendingChanges {
   });
 
   readonly hasErrors = computed(() => this.seekerForm().invalid() || !!this.instanceError());
+
+  private readonly snapshotSource = computed(() => ({ settings: this.model(), instances: this.instances() }));
+  private readonly dirtyTracker = createDirtyTracker(this.snapshotSource, ({ settings, instances }) => ({
+    ...settings,
+    instances: [...instances].sort((a, b) => a.arrInstanceId.localeCompare(b.arrInstanceId)),
+  }));
+  readonly dirty = this.dirtyTracker.dirty;
 
   constructor() {
     effect(() => {
@@ -151,45 +208,44 @@ export class SeekerComponent implements HasPendingChanges {
           selectionStrategy: config.selectionStrategy,
           useRoundRobin: config.useRoundRobin,
           postReleaseGraceHours: config.postReleaseGraceHours,
+          quietHoursEnabled: config.quietHoursEnabled,
+          quietHoursStart: config.quietHoursStart.slice(0, 5),
+          quietHoursEnd: config.quietHoursEnd.slice(0, 5),
         });
         this.instances.set(config.instances.map(i => ({
           arrInstanceId: i.arrInstanceId,
           instanceName: i.instanceName,
           instanceType: i.instanceType,
+          instanceVersion: i.instanceVersion,
           enabled: i.enabled,
           skipTags: [...i.skipTags],
+          includeTags: [...i.includeTags],
           lastProcessedAt: i.lastProcessedAt,
           arrInstanceEnabled: i.arrInstanceEnabled,
           activeDownloadLimit: i.activeDownloadLimit,
+          ignoreStruckDownloads: i.ignoreStruckDownloads,
+          recentGrabWindowHours: i.recentGrabWindowHours,
+          restUnitsEnabled: i.restUnitsEnabled,
+          restMaxDays: i.restMaxDays,
           minCycleTimeDays: i.minCycleTimeDays,
           monitoredOnly: i.monitoredOnly,
           useCutoff: i.useCutoff,
+          readsCustomFormatScores: i.readsCustomFormatScores,
+          choosesMonitoredOnly: i.choosesMonitoredOnly,
           useCustomFormatScore: i.useCustomFormatScore,
+          sonarrSearchMode: i.sonarrSearchMode,
+          radarrReleaseGate: i.radarrReleaseGate,
         })));
-        this.savedSnapshot.set(this.buildSnapshot());
+        this.dirtyTracker.markSaved();
       });
-    });
-
-    effect(() => {
-      if (this.configResource.error()) {
-        this.toast.error('Failed to load seeker settings');
-      }
-    });
-
-    effect(() => {
-      if (this.configResource.isLoading()) {
-        this.loader.start();
-      } else {
-        this.loader.stop();
-      }
     });
   }
 
   retry(): void {
-    this.configResource.reload();
+    this.settings.retry();
   }
 
-  readonly confirmRoundRobin = async (newValue: boolean): Promise<boolean> => {
+  readonly confirmRoundRobin = (newValue: boolean): Promise<boolean> => {
     if (!newValue) {
       return this.confirm.confirm({
         title: 'Disable Round Robin',
@@ -198,74 +254,66 @@ export class SeekerComponent implements HasPendingChanges {
         destructive: true,
       });
     }
-    return true;
+    return Promise.resolve(true);
   };
 
+  patchInstance(index: number, patch: Partial<InstanceState>): void {
+    this.instances.update(instances =>
+      instances.map((instance, i) => (i === index ? { ...instance, ...patch } : instance))
+    );
+  }
+
   toggleInstance(index: number): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], enabled: !updated[index].enabled };
-      return updated;
-    });
+    this.patchInstance(index, { enabled: !this.instances()[index].enabled });
   }
 
-  updateInstanceSkipTags(index: number, tags: string[]): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], skipTags: tags };
-      return updated;
-    });
-  }
-
+  // The inputs clear to null.
+  // The config needs a number.
   updateInstanceActiveDownloadLimit(index: number, limit: number | null): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], activeDownloadLimit: limit ?? 3 };
-      return updated;
-    });
+    this.patchInstance(index, { activeDownloadLimit: limit ?? 3 });
   }
 
   updateInstanceMinCycleTimeDays(index: number, days: number | null): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], minCycleTimeDays: days ?? 7 };
-      return updated;
-    });
+    this.patchInstance(index, { minCycleTimeDays: days ?? 7 });
   }
 
-  updateInstanceMonitoredOnly(index: number, value: boolean): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], monitoredOnly: value };
-      return updated;
-    });
+  updateInstanceRecentGrabWindowHours(index: number, hours: number | null): void {
+    this.patchInstance(index, { recentGrabWindowHours: hours ?? 24 });
   }
 
-  updateInstanceUseCutoff(index: number, value: boolean): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], useCutoff: value };
-      return updated;
-    });
+  updateInstanceRestUnitsEnabled(index: number, enabled: boolean): void {
+    this.patchInstance(index, { restUnitsEnabled: enabled });
   }
 
-  updateInstanceUseCustomFormatScore(index: number, value: boolean): void {
-    this.instances.update(instances => {
-      const updated = [...instances];
-      updated[index] = { ...updated[index], useCustomFormatScore: value };
-      return updated;
-    });
+  updateInstanceRestMaxDays(index: number, days: number | null): void {
+    this.patchInstance(index, { restMaxDays: days ?? 30 });
+  }
+
+  updateInstanceSonarrSearchMode(index: number, mode: unknown): void {
+    this.patchInstance(index, { sonarrSearchMode: mode as SonarrSearchMode });
+  }
+
+  searchesEpisodes(instance: InstanceState): boolean {
+    return instance.instanceType === 'Sonarr' || (instance.instanceType === 'Whisparr' && instance.instanceVersion === 2);
+  }
+
+  readsCustomFormatScores(instance: InstanceState): boolean {
+    return instance.readsCustomFormatScores;
+  }
+
+  choosesMonitoredOnly(instance: InstanceState): boolean {
+    return instance.choosesMonitoredOnly;
+  }
+
+  updateInstanceRadarrReleaseGate(index: number, gate: unknown): void {
+    this.patchInstance(index, { radarrReleaseGate: gate as RadarrReleaseGate });
   }
 
   getInstanceIcon(instanceType: string): string {
     return `icons/ext/${instanceType.toLowerCase()}-light.svg`;
   }
 
-  getInstanceTypeSeverity(type: string): BadgeSeverity {
-    if (type === 'Radarr') return 'warning';
-    if (type === 'Sonarr') return 'info';
-    return 'default';
-  }
+  readonly getInstanceTypeSeverity = instanceTypeSeverity;
 
   save(): void {
     const m = this.model();
@@ -276,47 +324,44 @@ export class SeekerComponent implements HasPendingChanges {
       selectionStrategy: m.selectionStrategy,
       useRoundRobin: m.useRoundRobin,
       postReleaseGraceHours: m.postReleaseGraceHours ?? 6,
+      quietHoursEnabled: m.quietHoursEnabled,
+      quietHoursStart: m.quietHoursStart || '23:00',
+      quietHoursEnd: m.quietHoursEnd || '07:00',
       instances: this.instances().map(i => ({
         arrInstanceId: i.arrInstanceId,
         enabled: i.enabled,
         skipTags: i.skipTags,
+        includeTags: i.includeTags,
         activeDownloadLimit: i.activeDownloadLimit,
+        ignoreStruckDownloads: i.ignoreStruckDownloads,
+        recentGrabWindowHours: i.recentGrabWindowHours,
+        restUnitsEnabled: i.restUnitsEnabled,
+        restMaxDays: i.restMaxDays,
         minCycleTimeDays: i.minCycleTimeDays,
         monitoredOnly: i.monitoredOnly,
         useCutoff: i.useCutoff,
         useCustomFormatScore: i.useCustomFormatScore,
+        sonarrSearchMode: i.sonarrSearchMode,
+        radarrReleaseGate: i.radarrReleaseGate,
       })),
     };
 
+    const snapshot = this.snapshotSource();
     this.saving.set(true);
     this.api.updateConfig(config).subscribe({
       next: () => {
         this.toast.success('Seeker settings saved');
         this.saving.set(false);
         this.saved.set(true);
-        setTimeout(() => this.saved.set(false), 1500);
-        this.savedSnapshot.set(this.buildSnapshot());
+        setTimeout(() => this.saved.set(false), SAVED_FLASH_MS);
+        this.dirtyTracker.markSaved(snapshot);
       },
       error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400
-          ? err.message
-          : 'Failed to save seeker settings');
+        this.toast.error(err.message);
         this.saving.set(false);
       },
     });
   }
-
-  private buildSnapshot(): string {
-    return JSON.stringify({
-      ...this.model(),
-      instances: [...this.instances()].sort((a, b) => a.arrInstanceId.localeCompare(b.arrInstanceId)),
-    });
-  }
-
-  readonly dirty = computed(() => {
-    const saved = this.savedSnapshot();
-    return saved !== '' && saved !== this.buildSnapshot();
-  });
 
   hasPendingChanges(): boolean {
     return this.dirty();

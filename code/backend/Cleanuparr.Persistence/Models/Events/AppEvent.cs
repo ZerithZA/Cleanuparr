@@ -17,7 +17,7 @@ namespace Cleanuparr.Persistence.Models.Events;
 [Index(nameof(ArrInstanceId))]
 [Index(nameof(CycleId))]
 [Index(nameof(DeleteReason))]
-public class AppEvent : IEvent
+public class AppEvent
 {
     [Key]
     public Guid Id { get; set; } = Guid.CreateVersion7();
@@ -116,6 +116,16 @@ public class AppEvent : IEvent
     public CleanReason? CleanReason { get; set; }
 
     /// <summary>
+    /// Original path of the entry (OrphanedFileMoved events), or its path in the orphaned directory (OrphanedFilePurged events)
+    /// </summary>
+    public string? OrphanedSourcePath { get; set; }
+
+    /// <summary>
+    /// Final path inside the orphaned directory, including any timestamp suffix (OrphanedFileMoved events)
+    /// </summary>
+    public string? OrphanedDestinationPath { get; set; }
+
+    /// <summary>
     /// Category of the cleaned download (DownloadCleaned events)
     /// </summary>
     [MaxLength(200)]
@@ -157,6 +167,11 @@ public class AppEvent : IEvent
     /// Reason a search was triggered (SearchTriggered events)
     /// </summary>
     public SeekerSearchReason? SearchReason { get; set; }
+
+    /// <summary>
+    /// What the searched Sonarr unit holds (SearchTriggered events)
+    /// </summary>
+    public SeekerContentKind? ContentKind { get; set; }
 
     /// <summary>
     /// Titles of items grabbed after search completion, populated by SeekerCommandMonitor (SearchTriggered events)

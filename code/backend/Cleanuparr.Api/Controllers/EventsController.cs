@@ -19,11 +19,13 @@ public class EventsController : ControllerBase
 {
     private readonly EventsContext _context;
     private readonly IDatabaseProvider _databaseProvider;
+    private readonly TimeProvider _timeProvider;
 
-    public EventsController(EventsContext context, IDatabaseProvider databaseProvider)
+    public EventsController(EventsContext context, IDatabaseProvider databaseProvider, TimeProvider timeProvider)
     {
         _context = context;
         _databaseProvider = databaseProvider;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -46,15 +48,7 @@ public class EventsController : ControllerBase
             page = 1;
         }
 
-        if (pageSize < 1)
-        {
-            pageSize = 50;
-        }
-
-        if (pageSize > 500)
-        {
-            pageSize = 500;
-        }
+        pageSize = Pagination.NormalizePageSize(pageSize);
 
         IQueryable<EventListItem> query = _context.Events
             .Select(EventListItem.FromEvent);
@@ -62,7 +56,7 @@ public class EventsController : ControllerBase
         // Apply filters
         if (!string.IsNullOrWhiteSpace(severity))
         {
-            if (Enum.TryParse<EventSeverity>(severity, true, out EventSeverity severityEnum))
+            if (EnumSentinel.TryParseSelectable(severity, out EventSeverity severityEnum))
             {
                 query = query.Where(e => e.Severity == severityEnum);
             }
@@ -70,7 +64,7 @@ public class EventsController : ControllerBase
 
         if (!string.IsNullOrWhiteSpace(eventType))
         {
-            if (Enum.TryParse<EventType>(eventType, true, out EventType eventTypeEnum))
+            if (EnumSentinel.TryParseSelectable(eventType, out EventType eventTypeEnum))
             {
                 query = query.Where(e => e.EventType == eventTypeEnum);
             }
@@ -136,28 +130,19 @@ public class EventsController : ControllerBase
     /// Gets a specific event by ID
     /// </summary>
     [HttpGet("{id}")]
-    public async Task<ActionResult<AppEvent>> GetEvent(Guid id)
+    public async Task<ActionResult<EventListItem>> GetEvent(Guid id)
     {
-        var eventEntity = await _context.Events.FindAsync(id);
+        EventListItem? eventItem = await _context.Events
+            .Where(e => e.Id == id)
+            .Select(EventListItem.FromEvent)
+            .FirstOrDefaultAsync();
 
-        if (eventEntity == null)
+        if (eventItem is null)
+        {
             return NotFound();
+        }
 
-        return Ok(eventEntity);
-    }
-
-    /// <summary>
-    /// Gets events by tracking ID
-    /// </summary>
-    [HttpGet("tracking/{trackingId}")]
-    public async Task<ActionResult<List<AppEvent>>> GetEventsByTracking(Guid trackingId)
-    {
-        var events = await _context.Events
-            .Where(e => e.TrackingId == trackingId)
-            .OrderBy(e => e.Timestamp)
-            .ToListAsync();
-
-        return Ok(events);
+        return Ok(eventItem);
     }
 
     /// <summary>
@@ -166,8 +151,7 @@ public class EventsController : ControllerBase
     [HttpGet("types")]
     public async Task<ActionResult<List<string>>> GetEventTypes()
     {
-        var types = Enum.GetNames(typeof(EventType)).ToList();
-        return Ok(types);
+        return Ok(EnumSentinel.SelectableNames<EventType>());
     }
 
     /// <summary>
@@ -176,15 +160,14 @@ public class EventsController : ControllerBase
     [HttpGet("severities")]
     public async Task<ActionResult<List<string>>> GetSeverities()
     {
-        var severities = Enum.GetNames(typeof(EventSeverity)).ToList();
-        return Ok(severities);
+        return Ok(EnumSentinel.SelectableNames<EventSeverity>());
     }
 
     [HttpGet("timeline")]
     public async Task<ActionResult<EventTypeTimelineResponse>> GetTimeline([FromQuery] int hours = 720)
     {
         hours = TimelineWindow.ClampHours(hours);
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset now = _timeProvider.GetUtcNow();
         DateTimeOffset cutoff = now.AddHours(-hours);
         TimelineBucketSize size = TimelineBucketing.DefaultFor(hours);
 
@@ -207,8 +190,12 @@ public class EventsController : ControllerBase
         foreach (BucketTypeCount row in rows)
         {
             DateTimeOffset bucket = TimelineBucketing.ParseKey(row.Bucket, size);
-            EventType type = Enum.Parse<EventType>(row.EventType, ignoreCase: true);
-            byBucketType[(bucket, type)] = row.Count;
+            // Raw SQL skips the value converters, so mirror what they do with unknown text.
+            EventType type = EnumSentinel.ParseOrUnknown<EventType>(row.EventType);
+            // Several unrecognised types read as one.
+            // Their rows have to add up.
+            byBucketType.TryGetValue((bucket, type), out int running);
+            byBucketType[(bucket, type)] = running + row.Count;
             presentSet.Add(type);
         }
 

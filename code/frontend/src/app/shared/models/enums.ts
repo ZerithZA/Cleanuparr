@@ -9,7 +9,43 @@ export enum DownloadClientTypeName {
   Transmission = 'Transmission',
   uTorrent = 'uTorrent',
   rTorrent = 'rTorrent',
-  SABnzbd = 'SABnzbd',
+  Sabnzbd = 'Sabnzbd',
+  Amule = 'Amule',
+}
+
+export enum DownloadClientAuthField {
+  Username = 'Username',
+  Password = 'Password',
+  ApiKey = 'ApiKey',
+  HttpAuthUsername = 'HttpAuthUsername',
+  HttpAuthPassword = 'HttpAuthPassword',
+}
+
+export enum HttpAuthType {
+  Basic = 'Basic',
+  Digest = 'Digest',
+}
+
+export enum DownloadClientCapability {
+  QueueCheck = 'QueueCheck',
+  FileBlocking = 'FileBlocking',
+  OrphanClaims = 'OrphanClaims',
+  SeedingCleanup = 'SeedingCleanup',
+  Unlinked = 'Unlinked',
+  TagFiltering = 'TagFiltering',
+  SeedersFiltering = 'SeedersFiltering',
+  DeadTorrent = 'DeadTorrent',
+  IgnoreSeeders = 'IgnoreSeeders',
+  ErrorRecovery = 'ErrorRecovery',
+  CategoryChange = 'CategoryChange',
+  Tagging = 'Tagging',
+  FloodTags = 'FloodTags',
+  UnlinkedFilter = 'UnlinkedFilter',
+  SeedingFilter = 'SeedingFilter',
+  AltSpeedLimit = 'AltSpeedLimit',
+  MetadataStall = 'MetadataStall',
+  FileListing = 'FileListing',
+  ClientClaimedPaths = 'ClientClaimedPaths',
 }
 
 export enum NotificationProviderType {
@@ -20,6 +56,8 @@ export enum NotificationProviderType {
   Telegram = 'Telegram',
   Discord = 'Discord',
   Gotify = 'Gotify',
+  Webhook = 'Webhook',
+  Email = 'Email',
 }
 
 export enum AppriseMode {
@@ -64,6 +102,23 @@ export enum TorrentPrivacyType {
   Both = 'Both',
 }
 
+export enum QueueRuleContentType {
+  All = 'All',
+  New = 'New',
+  Upgrade = 'Upgrade',
+}
+
+export enum WebhookMethod {
+  Post = 'Post',
+  Put = 'Put',
+}
+
+export enum EmailEncryption {
+  Preferred = 'Preferred',
+  Always = 'Always',
+  Never = 'Never',
+}
+
 export enum NtfyAuthenticationType {
   None = 'None',
   BasicAuth = 'BasicAuth',
@@ -92,6 +147,7 @@ export enum JobType {
   DownloadCleaner = 'DownloadCleaner',
   BlacklistSynchronizer = 'BlacklistSynchronizer',
   Seeker = 'Seeker',
+  CustomFormatScoreSyncer = 'CustomFormatScoreSyncer',
 }
 
 export enum SelectionStrategy {
@@ -101,11 +157,18 @@ export enum SelectionStrategy {
   NewestFirst = 'NewestFirst',
   NewestWeighted = 'NewestWeighted',
   Random = 'Random',
+  CustomFormatGapWeighted = 'CustomFormatGapWeighted',
 }
 
-export enum SeriesSearchType {
+export enum SonarrSearchMode {
+  Auto = 'Auto',
   Season = 'Season',
-  Series = 'Series',
+  Episode = 'Episode',
+}
+
+export enum RadarrReleaseGate {
+  ReleaseDate = 'ReleaseDate',
+  ArrAvailability = 'ArrAvailability',
 }
 
 export enum SearchCommandStatus {
@@ -127,12 +190,74 @@ export enum DeleteReason {
   AllFilesSkippedByQBit = 'AllFilesSkippedByQBit',
   AllFilesBlocked = 'AllFilesBlocked',
   AtLeastOneFileBlocked = 'AtLeastOneFileBlocked',
+  DownloadFailed = 'DownloadFailed',
+  Errored = 'Errored',
 }
 
-export enum CleanReason {
-  None = 'None',
-  MaxRatioReached = 'MaxRatioReached',
-  MaxSeedTimeReached = 'MaxSeedTimeReached',
+export enum InstanceType {
+  Sonarr = 'Sonarr',
+  Radarr = 'Radarr',
+  Lidarr = 'Lidarr',
+  Readarr = 'Readarr',
+  Chaptarr = 'Chaptarr',
+  Whisparr = 'Whisparr',
+  Sportarr = 'Sportarr',
+  LazyLibrarian = 'LazyLibrarian',
 }
 
-export type ArrType = 'sonarr' | 'radarr' | 'lidarr' | 'readarr' | 'whisparr' | 'sportarr' | 'lazylibrarian';
+export type ArrType = 'sonarr' | 'radarr' | 'lidarr' | 'readarr' | 'chaptarr' | 'whisparr' | 'sportarr' | 'lazylibrarian';
+
+export enum SeedingRuleAction {
+  Delete = 'Delete',
+  Stop = 'Stop',
+}
+
+export enum EventSeverity {
+  Test = 'Test',
+  Information = 'Information',
+  Warning = 'Warning',
+  Important = 'Important',
+  Error = 'Error',
+}
+
+export enum StrikeType {
+  Stalled = 'Stalled',
+  DownloadingMetadata = 'DownloadingMetadata',
+  FailedImport = 'FailedImport',
+  SlowSpeed = 'SlowSpeed',
+  SlowTime = 'SlowTime',
+  DeadTorrent = 'DeadTorrent',
+}
+
+// Quartz trigger states as JobManagementService spells them on the wire.
+export enum JobStatus {
+  Scheduled = 'Scheduled',
+  Paused = 'Paused',
+  Complete = 'Complete',
+  Error = 'Error',
+  Running = 'Running',
+  NotScheduled = 'Not Scheduled',
+  NotFound = 'Not Found',
+  Unknown = 'Unknown',
+}
+
+export enum EventType {
+  FailedImportStrike = 'FailedImportStrike',
+  StalledStrike = 'StalledStrike',
+  DownloadingMetadataStrike = 'DownloadingMetadataStrike',
+  SlowSpeedStrike = 'SlowSpeedStrike',
+  SlowTimeStrike = 'SlowTimeStrike',
+  DeadTorrentStrike = 'DeadTorrentStrike',
+  ErroredStrike = 'ErroredStrike',
+  QueueItemDeleted = 'QueueItemDeleted',
+  DownloadCleaned = 'DownloadCleaned',
+  CategoryChanged = 'CategoryChanged',
+  DownloadMarkedForDeletion = 'DownloadMarkedForDeletion',
+  SearchTriggered = 'SearchTriggered',
+  StrikeReset = 'StrikeReset',
+  ForceImported = 'ForceImported',
+  DownloadStopped = 'DownloadStopped',
+  SeekerCycleCompleted = 'SeekerCycleCompleted',
+  OrphanedFileMoved = 'OrphanedFileMoved',
+  OrphanedFilePurged = 'OrphanedFilePurged',
+}

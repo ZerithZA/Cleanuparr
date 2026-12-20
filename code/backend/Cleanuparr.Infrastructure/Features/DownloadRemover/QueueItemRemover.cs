@@ -67,14 +67,17 @@ public sealed class QueueItemRemover : IQueueItemRemover
                     throw new NotSupportedException($"removal target {request.Target.GetType().Name} is not supported");
             }
         }
-        catch (HttpRequestException exception)
+        catch (Exception exception)
         {
-            if (exception.StatusCode is not HttpStatusCode.NotFound)
+            // A failed removal leaves the download in the queue.
+            await ClearRemovalFlagAsync(request.Target.DownloadId);
+
+            if (exception is HttpRequestException { StatusCode: HttpStatusCode.NotFound })
             {
-                throw;
+                throw new Exception($"Item might have already been deleted by your {request.Instance.ArrConfig.Type} instance", exception);
             }
 
-            throw new Exception($"Item might have already been deleted by your {request.Instance.ArrConfig.Type} instance", exception);
+            throw;
         }
         finally
         {
@@ -86,9 +89,9 @@ public sealed class QueueItemRemover : IQueueItemRemover
     {
         InstanceType instanceType = request.Instance.ArrConfig.Type;
         IArrClient arrClient = _arrClientFactory.GetClient(instanceType, request.Instance.Version);
-        await arrClient.DeleteQueueItemAsync(request.Instance, target.Record, target.RemoveFromClient, target.ChangeCategory, request.DeleteReason);
+        bool sent = await arrClient.DeleteQueueItemAsync(request.Instance, target.Record, target.RemoveFromClient, target.ChangeCategory, request.DeleteReason);
 
-        await MarkDownloadRemovedAsync(target.DownloadId);
+        await MarkDownloadRemovedAsync(target.DownloadId, sent);
 
         SetRemovalContext(request, target, instanceType);
         ContextProvider.Set(nameof(QueueRecord), target.Record);
@@ -100,14 +103,18 @@ public sealed class QueueItemRemover : IQueueItemRemover
             return;
         }
 
-        _eventsContext.SearchQueue.Add(new SearchQueueItem
+        foreach (SearchItem searchItem in target.AdditionalSearchItems.Prepend(target.SearchItem))
         {
-            ArrInstanceId = request.Instance.Id,
-            ItemId = target.SearchItem.Id,
-            SeriesId = (target.SearchItem as SeriesSearchItem)?.SeriesId,
-            SearchType = (target.SearchItem as SeriesSearchItem)?.SearchType.ToString(),
-            Title = target.Title,
-        });
+            _eventsContext.SearchQueue.Add(new SearchQueueItem
+            {
+                ArrInstanceId = request.Instance.Id,
+                ItemId = searchItem.Id,
+                SeriesId = (searchItem as SeriesSearchItem)?.SeriesId,
+                SearchType = (searchItem as SeriesSearchItem)?.SearchType.ToString(),
+                Title = target.Title,
+                IsDryRun = !sent,
+            });
+        }
 
         await _eventsContext.SaveChangesAsync();
     }
@@ -124,8 +131,8 @@ public sealed class QueueItemRemover : IQueueItemRemover
 
         bool snatchCleared = await TryClearSnatchAsync(request, target);
 
-        await _lazyLibrarianService.ResetItemAsync(request.Instance, item);
-        await MarkDownloadRemovedAsync(target.DownloadId);
+        bool sent = await _lazyLibrarianService.ResetItemAsync(request.Instance, item);
+        await MarkDownloadRemovedAsync(target.DownloadId, sent);
 
         _logger.LogInformation(
             "queue item reset in LazyLibrarian with reason {Reason} | {Url} | {Title}",
@@ -162,7 +169,7 @@ public sealed class QueueItemRemover : IQueueItemRemover
         if (!target.RemovedFromClient)
         {
             _logger.LogInformation(
-                "search not triggered | the torrent is still in the download client | {Title}",
+                "search not triggered | the download is still in the download client | {Title}",
                 target.Title
             );
 
@@ -207,17 +214,31 @@ public sealed class QueueItemRemover : IQueueItemRemover
         }
     }
 
-    private async Task MarkDownloadRemovedAsync(string downloadId)
+    /// <remarks>
+    /// A skipped request leaves the download queued.
+    /// Marking it removed would turn its next strike into a false return.
+    /// </remarks>
+    private async Task MarkDownloadRemovedAsync(string downloadId, bool sent)
     {
-        string normalized = downloadId.ToLower();
+        if (!sent)
+        {
+            return;
+        }
 
         await _eventsContext.DownloadItems
-            .Where(x => x.DownloadId.ToLower() == normalized)
+            .Where(x => x.DownloadId == downloadId)
             .ExecuteUpdateAsync(setter =>
             {
                 setter.SetProperty(x => x.IsRemoved, true);
                 setter.SetProperty(x => x.IsMarkedForRemoval, false);
             });
+    }
+
+    private async Task ClearRemovalFlagAsync(string downloadId)
+    {
+        await _eventsContext.DownloadItems
+            .Where(x => x.DownloadId == downloadId && x.IsMarkedForRemoval)
+            .ExecuteUpdateAsync(setter => setter.SetProperty(x => x.IsMarkedForRemoval, false));
     }
 
     private async Task<bool> ShouldQueueSearchAsync(QueueItemRemoveRequest request, RemovalTarget target)

@@ -1,5 +1,3 @@
-﻿using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 using Cleanuparr.Domain.Entities.Deluge.Response;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Extensions;
@@ -12,135 +10,86 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.Deluge;
 public partial class DelugeService
 {
     /// <inheritdoc/>
-    public override async Task<BlockFilesResult> BlockUnwantedFilesAsync(string hash, IReadOnlyList<string> ignoredDownloads)
+    public async Task<FileBlockingLookup> FindForFileBlockingAsync(string downloadId, IReadOnlyList<string> ignoredDownloads)
     {
-        hash = hash.ToLowerInvariant();
+        downloadId = downloadId.ToLowerInvariant();
 
-        DownloadStatus? download = await _client.GetTorrentStatus(hash);
+        DownloadStatus? download = await _client.GetTorrentStatus(downloadId);
         BlockFilesResult result = new();
-        
-        if (download?.Hash is null)
+
+        if (download?.Hash is null || download?.Name is null)
         {
-            _logger.LogDebug("failed to find torrent {hash} in the {name} download client", hash, _downloadClientConfig.Name);
-            return result;
+            _logger.LogDebug("failed to find torrent {DownloadId} in the {Name} download client", downloadId, _downloadClientConfig.Name);
+            return new DecidedFileBlocking(result);
         }
-        
+
         result.IsPrivate = download.Private;
         result.Found = true;
-        result.Torrent = new DelugeItemWrapper(download);
+        result.Item = new DelugeItemWrapper(download);
         SetDownloadClientContext();
 
         if (ignoredDownloads.Count > 0 && download.ShouldIgnore(ignoredDownloads))
         {
-            _logger.LogInformation("skip | download is ignored | {name}", download.Name);
-            return result;
+            _logger.LogInformation("skip | download is ignored | {Name}", download.Name);
+            return new DecidedFileBlocking(result);
         }
-        
-        var malwareBlockerConfig = ContextProvider.Get<ContentBlockerConfig>();
-        
-        if (malwareBlockerConfig.IgnorePrivate && download.Private)
-        {
-            // ignore private trackers
-            _logger.LogDebug("skip files check | download is private | {name}", download.Name);
-            return result;
-        }
-        
+
+        return new DelugeScanFileBlocking(result, downloadId, download.Name);
+    }
+
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<BlockableFile>?> GetBlockableFilesAsync(ScanFileBlocking scan)
+    {
+        DelugeScanFileBlocking delugeScan = (DelugeScanFileBlocking)scan;
         DelugeContents? contents = null;
 
         try
         {
-            contents = await _client.GetTorrentFiles(hash);
+            contents = await _client.GetTorrentFiles(scan.DownloadId);
         }
         catch (Exception exception)
         {
-            _logger.LogWarning(exception, "failed to find files in the download client | {name}", download.Name);
+            _logger.LogWarning(exception, "failed to find files in the download client | {Name}", scan.Name);
         }
 
         if (contents is null)
         {
-            return result;
+            return null;
         }
-        
-        Dictionary<int, int> priorities = [];
-        bool hasPriorityUpdates = false;
-        long totalFiles = 0;
-        long totalUnwantedFiles = 0;
-        
-        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        BlocklistType blocklistType = _blocklistProvider.GetBlocklistType(instanceType);
-        ConcurrentBag<string> patterns = _blocklistProvider.GetPatterns(instanceType);
-        ConcurrentBag<Regex> regexes = _blocklistProvider.GetRegexes(instanceType);
+
+        // Deluge's priority API takes the full per-file vector, so keep every original priority
+        List<BlockableFile> files = [];
 
         ProcessFiles(contents.Contents, (name, file) =>
         {
-            totalFiles++;
-            int priority = file.Priority;
-
-            if (result.ShouldRemove)
-            {
-                return;
-            }
-
-            if (file.Priority is 0)
-            {
-                _logger.LogTrace("File is already skipped | {file}", file.Path);
-                totalUnwantedFiles++;
-            }
-
-            if (file.Priority is not 0 && !_filenameEvaluator.IsValid(name, blocklistType, patterns, regexes))
-            {
-                totalUnwantedFiles++;
-                priority = 0;
-                hasPriorityUpdates = true;
-                _logger.LogInformation("unwanted file found | {file}", file.Path);
-
-                if (malwareBlockerConfig.DeleteIfAnyFileBlocked)
-                {
-                    _logger.LogDebug("at least one file is blocked for {name}", download.Name);
-                    result.ShouldRemove = true;
-                    result.DeleteReason = DeleteReason.AtLeastOneFileBlocked;
-                    return;
-                }
-            }
-            
-            _logger.LogTrace("File is valid | {file}", file.Path);
-            priorities.Add(file.Index, priority);
+            delugeScan.OriginalPriorities[file.Index] = file.Priority;
+            files.Add(new BlockableFile(file.Index, name, file.Path, file.Priority is 0
+                ? FileBlockAction.AlreadySkipped
+                : FileBlockAction.CheckBlocklist));
         });
 
-        if (result.ShouldRemove)
+        return files;
+    }
+
+    /// <inheritdoc/>
+    public async Task MarkFilesAsSkippedAsync(ScanFileBlocking scan, IReadOnlyList<int> indices, DeleteReason reason)
+    {
+        DelugeScanFileBlocking delugeScan = (DelugeScanFileBlocking)scan;
+        ContentBlockerConfig malwareBlockerConfig = ContextProvider.Get<ContentBlockerConfig>();
+
+        // Zeroing every priority before removal crashes Deluge (#281); a kept private torrent still needs it
+        bool staysInClient = scan.Result.IsPrivate && !malwareBlockerConfig.DeletePrivate;
+        if (reason is DeleteReason.AllFilesBlocked && !staysInClient)
         {
-            return result;
+            return;
         }
 
-        if (!hasPriorityUpdates)
-        {
-            return result;
-        }
-        
-        _logger.LogDebug("changing priorities | torrent {hash}", hash);
-
-        List<int> sortedPriorities = priorities
+        HashSet<int> unwantedLookup = [..indices];
+        List<int> sortedPriorities = delugeScan.OriginalPriorities
             .OrderBy(x => x.Key)
-            .Select(x => x.Value)
+            .Select(x => unwantedLookup.Contains(x.Key) ? 0 : x.Value)
             .ToList();
 
-        if (totalUnwantedFiles == totalFiles)
-        {
-            _logger.LogDebug("All files are blocked for {name}", download.Name);
-            result.ShouldRemove = true;
-            result.DeleteReason = DeleteReason.AllFilesBlocked;
-            return result;
-        }
-
-        _logger.LogDebug("Marking {count} unwanted files as skipped for {name}", totalUnwantedFiles, download.Name);
-
-        await _dryRunInterceptor.InterceptAsync(() => ChangeFilesPriority(hash, sortedPriorities));
-
-        return result;
-    }
-    
-    protected virtual async Task ChangeFilesPriority(string hash, List<int> sortedPriorities)
-    {
-        await _client.ChangeFilesPriority(hash, sortedPriorities);
+        await _client.ChangeFilesPriority(scan.DownloadId, sortedPriorities);
     }
 }

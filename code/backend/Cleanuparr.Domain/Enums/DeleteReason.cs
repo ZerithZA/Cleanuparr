@@ -12,4 +12,6 @@ public enum DeleteReason
     AllFilesSkippedByQBit,
     AllFilesBlocked,
     AtLeastOneFileBlocked,
+    DownloadFailed,
+    Errored,
 }

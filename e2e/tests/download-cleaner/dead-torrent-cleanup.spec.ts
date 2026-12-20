@@ -16,6 +16,8 @@ import { DelugeDriver } from '../helpers/torrent-clients/deluge';
 import { UTorrentDriver } from '../helpers/torrent-clients/utorrent';
 import { buildFolderTorrent, resetDirectory } from '../helpers/torrent-fixtures';
 import { mkdirShared } from '../helpers/shared-volume';
+import { WireMockClient } from '../helpers/mocks/wiremock-client';
+import { TEST_CONFIG } from '../helpers/test-config';
 
 const HOST_DOWNLOADS = resolve(__dirname, '..', '..', 'test-data', 'downloads');
 const CLIENT_DOWNLOADS = '/downloads';
@@ -23,6 +25,10 @@ const TARGET = 'cleanuparr-dead';
 const MAX_STRIKES = 3;
 const DEAD_ANNOUNCE = 'http://tracker.invalid/announce';
 const ALIVE_ANNOUNCE_HOST = 'http://127.0.0.1:6969/announce';
+const ZERO_SEEDERS_SOURCE = 'qb-zero';
+// libtorrent blocks loopback trackers unless the path is exactly /announce
+const ZERO_SEEDERS_ANNOUNCE = 'http://127.0.0.1:9200/announce';
+const TRACKER_WORKING = 2;
 const ALIVE_ANNOUNCE_BRIDGE = 'http://host.docker.internal:6969/announce';
 
 function sleep(ms: number): Promise<void> {
@@ -49,6 +55,7 @@ const utorrent = new UTorrentDriver();
  * Two scenarios may share the same physical client (e.g. qBittorrent category
  * vs tag) — they use different source categories so they never overlap, and
  * the physical client is prepared (ready/clear/reset) only once.
+ * Label-only clients (Deluge, uTorrent) fall back to a label change when useTag is on.
  */
 interface Scenario {
   key: string;
@@ -143,12 +150,36 @@ const scenarios: Scenario[] = [
       return (await deluge.getTorrentLabel(hash)) === TARGET;
     },
   },
+  // Deluge: useTag falls back to the label.
+  {
+    key: 'Deluge (tag fallback)', driver: deluge, physicalSlug: 'deluge', source: 'dl-tag', useTag: true, aliveAnnounce: ALIVE_ANNOUNCE_HOST, soloSeedSparable: true,
+    async addSeeding(name, announce) {
+      const d = buildTorrent('deluge', name, announce);
+      await deluge.addSeedingTorrent({ metainfo: d.metainfo, savePath: CLIENT_DOWNLOADS, category: 'dl-tag', name: d.name, infoHash: d.infoHash });
+      return d.infoHash;
+    },
+    async isMoved(hash) {
+      return (await deluge.getTorrentLabel(hash)) === TARGET;
+    },
+  },
   // µTorrent — label (bridge-networked → reaches opentracker via host.docker.internal).
   {
     key: 'uTorrent', driver: utorrent, physicalSlug: 'utorrent', source: 'ut-src', useTag: false, aliveAnnounce: ALIVE_ANNOUNCE_BRIDGE, soloSeedSparable: false,
     async addSeeding(name, announce) {
       const d = buildTorrent('utorrent', name, announce);
       await utorrent.addSeedingTorrent({ metainfo: d.metainfo, savePath: CLIENT_DOWNLOADS, category: 'ut-src', name: d.name, infoHash: d.infoHash });
+      return d.infoHash;
+    },
+    async isMoved(hash) {
+      return (await utorrent.getTorrentLabel(hash)) === TARGET;
+    },
+  },
+  // µTorrent: useTag falls back to the label.
+  {
+    key: 'uTorrent (tag fallback)', driver: utorrent, physicalSlug: 'utorrent', source: 'ut-tag', useTag: true, aliveAnnounce: ALIVE_ANNOUNCE_BRIDGE, soloSeedSparable: false,
+    async addSeeding(name, announce) {
+      const d = buildTorrent('utorrent', name, announce);
+      await utorrent.addSeedingTorrent({ metainfo: d.metainfo, savePath: CLIENT_DOWNLOADS, category: 'ut-tag', name: d.name, infoHash: d.infoHash });
       return d.infoHash;
     },
     async isMoved(hash) {
@@ -221,7 +252,6 @@ test.describe.serial('Dead torrent cleanup', () => {
         enabled: true,
         name: `${s.key} dead e2e`,
         typeName: s.driver.typeName,
-        type: 'Torrent',
         host: s.driver.cleanuparrHost,
         username: s.driver.username ?? '',
         password: s.driver.password ?? '',
@@ -234,6 +264,7 @@ test.describe.serial('Dead torrent cleanup', () => {
         enabled: true,
         targetCategory: TARGET,
         useTag: s.useTag,
+        ignoreSeeders: false,
         maxStrikes: MAX_STRIKES,
         categories: [s.source],
       });
@@ -274,6 +305,84 @@ test.describe.serial('Dead torrent cleanup', () => {
       if (s.soloSeedSparable) {
         expect(await s.isMoved(alive.get(s.key)!), `${s.key}: seeded torrent was wrongly moved`).toBe(false);
       }
+    }
+  });
+
+  test('qBittorrent: ignore seeders spares a working tracker that reports zero seeders', async () => {
+    test.setTimeout(300_000);
+
+    const wiremock = new WireMockClient(TEST_CONFIG.mocks.downloadClientAdminUrl);
+    const stub = await wiremock.stub({
+      request: { method: 'GET', urlPath: '/announce' },
+      response: {
+        status: 200,
+        headers: { 'Content-Type': 'text/plain' },
+        body: 'd8:completei0e10:incompletei0e8:intervali60e5:peers0:e',
+      },
+    });
+
+    try {
+      const createRes = await createDownloadClient(token, {
+        enabled: true,
+        name: 'qBittorrent ignore seeders e2e',
+        typeName: qbit.typeName,
+        host: qbit.cleanuparrHost,
+        username: qbit.username ?? '',
+        password: qbit.password ?? '',
+      });
+      expect(createRes.status).toBeGreaterThanOrEqual(200);
+      expect(createRes.status).toBeLessThan(300);
+      const clientId = (await createRes.json()).id;
+
+      const configure = async (ignoreSeeders: boolean) => {
+        const cfg = await updateDeadTorrentConfig(token, clientId, {
+          enabled: true,
+          targetCategory: TARGET,
+          useTag: false,
+          ignoreSeeders,
+          maxStrikes: MAX_STRIKES,
+          categories: [ZERO_SEEDERS_SOURCE],
+        });
+        expect(cfg.status).toBe(200);
+      };
+      await configure(true);
+
+      const d = buildTorrent('qbittorrent', 'zero-seeders-qbittorrent', ZERO_SEEDERS_ANNOUNCE);
+      await qbit.addSeedingTorrent({ metainfo: d.metainfo, savePath: CLIENT_DOWNLOADS, category: ZERO_SEEDERS_SOURCE, infoHash: d.infoHash });
+      await waitForRegistered(qbit, d.infoHash);
+      await qbit.forceStart(d.infoHash);
+
+      let working = false;
+      for (let i = 0; i < 60 && !working; i++) {
+        working = (await qbit.getTrackerStatuses(d.infoHash)).some((t) => t.url === ZERO_SEEDERS_ANNOUNCE && t.status === TRACKER_WORKING);
+        if (!working) {
+          await sleep(1_000);
+        }
+      }
+      expect(working, 'qBittorrent never reported the tracker as Working').toBe(true);
+      expect(await qbit.getSwarmSeeds(d.infoHash)).toBe(0);
+
+      const moved = () => qbit.getTorrentCategory(d.infoHash).then((c) => c === TARGET);
+
+      for (let run = 0; run < MAX_STRIKES + 3; run++) {
+        const trig = await triggerJob(token, 'DownloadCleaner');
+        expect(trig.ok, `triggerJob: ${trig.status}`).toBe(true);
+        await sleep(13_000);
+        expect(await moved(), 'torrent was moved although seeders are ignored').toBe(false);
+      }
+
+      // Control: the same torrent strikes on its zero seeders once the flag is off.
+      await configure(false);
+      let movedWithoutFlag = false;
+      for (let run = 0; run < MAX_STRIKES + 3 && !movedWithoutFlag; run++) {
+        const trig = await triggerJob(token, 'DownloadCleaner');
+        expect(trig.ok, `triggerJob: ${trig.status}`).toBe(true);
+        await sleep(13_000);
+        movedWithoutFlag = await moved();
+      }
+      expect(movedWithoutFlag, 'torrent was not moved with ignore seeders off').toBe(true);
+    } finally {
+      await fetch(`${TEST_CONFIG.mocks.downloadClientAdminUrl}/mappings/${stub.id}`, { method: 'DELETE' });
     }
   });
 });

@@ -6,6 +6,7 @@ using Cleanuparr.Api.Tests.TestHelpers;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Persistence;
+using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -46,7 +47,8 @@ public class SeedingRulesControllerTests : IDisposable
         double maxSeedTime = -1,
         int minSeeders = 0,
         double maxInactiveDays = -1,
-        bool deleteSourceFiles = true)
+        bool deleteSourceFiles = true,
+        SeedingRuleAction action = SeedingRuleAction.Delete)
     {
         return new SeedingRuleRequest
         {
@@ -63,6 +65,7 @@ public class SeedingRulesControllerTests : IDisposable
             MinSeeders = minSeeders,
             MaxInactiveDays = maxInactiveDays,
             DeleteSourceFiles = deleteSourceFiles,
+            Action = action,
         };
     }
 
@@ -73,10 +76,16 @@ public class SeedingRulesControllerTests : IDisposable
         return rules.ToList();
     }
 
-    private static T GetCreatedRule<T>(IActionResult result) where T : ISeedingRule
+    private static SeedingRuleResponse GetCreatedRule(IActionResult result)
     {
-        var createdResult = result.ShouldBeOfType<CreatedAtActionResult>();
-        return createdResult.Value.ShouldBeOfType<T>();
+        CreatedAtActionResult createdResult = result.ShouldBeOfType<CreatedAtActionResult>();
+        return createdResult.Value.ShouldBeOfType<SeedingRuleResponse>();
+    }
+
+    private static SeedingRuleResponse GetUpdatedRule(IActionResult result)
+    {
+        OkObjectResult okResult = result.ShouldBeOfType<OkObjectResult>();
+        return okResult.Value.ShouldBeOfType<SeedingRuleResponse>();
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -171,7 +180,7 @@ public class SeedingRulesControllerTests : IDisposable
         var createdResult = result.ShouldBeOfType<CreatedAtActionResult>();
         createdResult.StatusCode.ShouldBe(201);
 
-        QBitSeedingRule rule = GetCreatedRule<QBitSeedingRule>(result);
+        SeedingRuleResponse rule = GetCreatedRule(result);
         rule.Name.ShouldBe("Movies Rule");
         rule.Categories.ShouldBe(new List<string> { "movies", "films" });
     }
@@ -184,7 +193,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        GetCreatedRule<QBitSeedingRule>(result).Priority.ShouldBe(1);
+        GetCreatedRule(result).Priority.ShouldBe(1);
     }
 
     [Fact]
@@ -195,7 +204,18 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        GetCreatedRule<QBitSeedingRule>(result).MinSeeders.ShouldBe(5);
+        GetCreatedRule(result).MinSeeders.ShouldBe(5);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ClientWithoutSeedingCleanupCapability_ReturnsBadRequest()
+    {
+        var client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Sabnzbd, "Test Sabnzbd");
+        var request = CreateValidRequest();
+
+        var result = await _controller.CreateSeedingRule(client.Id, request);
+
+        result.ShouldBeOfType<ObjectResult>().StatusCode.ShouldBe(StatusCodes.Status400BadRequest);
     }
 
     [Fact]
@@ -206,7 +226,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        GetCreatedRule<QBitSeedingRule>(result).MaxInactiveDays.ShouldBe(30);
+        GetCreatedRule(result).MaxInactiveDays.ShouldBe(30);
     }
 
     [Fact]
@@ -219,7 +239,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        GetCreatedRule<QBitSeedingRule>(result).Priority.ShouldBe(2);
+        GetCreatedRule(result).Priority.ShouldBe(2);
     }
 
     [Fact]
@@ -249,7 +269,7 @@ public class SeedingRulesControllerTests : IDisposable
         var client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
         var request = CreateValidRequest(categories: []);
 
-        await Should.ThrowAsync<ValidationException>(() => _controller.CreateSeedingRule(client.Id, request));
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.CreateSeedingRule(client.Id, request));
     }
 
     [Fact]
@@ -261,7 +281,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        QBitSeedingRule rule = GetCreatedRule<QBitSeedingRule>(result);
+        SeedingRuleResponse rule = GetCreatedRule(result);
         rule.TrackerPatterns.ShouldBe(new List<string> { "valid.com", "trimmed.com" });
     }
 
@@ -274,7 +294,140 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.CreateSeedingRule(client.Id, request);
 
-        GetCreatedRule<TransmissionSeedingRule>(result).TagsAny.ShouldBe(new List<string> { "tag1" });
+        GetCreatedRule(result).TagsAny.ShouldBe(new List<string> { "tag1" });
+        _dataContext.TransmissionSeedingRules.Count().ShouldBe(1);
+    }
+
+    [Theory]
+    [InlineData(DownloadClientTypeName.qBittorrent)]
+    [InlineData(DownloadClientTypeName.Transmission)]
+    [InlineData(DownloadClientTypeName.Deluge)]
+    [InlineData(DownloadClientTypeName.uTorrent)]
+    [InlineData(DownloadClientTypeName.rTorrent)]
+    public async Task CreateSeedingRule_WithStopAction_ReturnsStopAction(DownloadClientTypeName typeName)
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, typeName, $"Test {typeName}");
+        SeedingRuleRequest request = CreateValidRequest(action: SeedingRuleAction.Stop);
+
+        IActionResult result = await _controller.CreateSeedingRule(client.Id, request);
+
+        result.ShouldBeOfType<CreatedAtActionResult>();
+        SeedingRuleResponse rule = GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single();
+        rule.Action.ShouldBe(SeedingRuleAction.Stop);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ForAmule_PersistsInAmuleTable()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+
+        IActionResult result = await _controller.CreateSeedingRule(client.Id, CreateValidRequest());
+
+        GetCreatedRule(result).Action.ShouldBe(SeedingRuleAction.Delete);
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(1);
+        GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single().Name.ShouldBe("Test Rule");
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ForAmuleWithStopAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+
+        await Should.ThrowAsync<CustomValidationException>(
+            () => _controller.CreateSeedingRule(client.Id, CreateValidRequest(action: SeedingRuleAction.Stop)));
+
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ForAmuleWithoutDeletingFiles_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+
+        await Should.ThrowAsync<CustomValidationException>(
+            () => _controller.CreateSeedingRule(client.Id, CreateValidRequest(deleteSourceFiles: false)));
+
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ForAmuleWithTrackerPatterns_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+
+        await Should.ThrowAsync<CustomValidationException>(
+            () => _controller.CreateSeedingRule(client.Id, CreateValidRequest(trackerPatterns: ["tracker.example.com"])));
+
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ForAmuleWithPrivatePrivacyType_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+        SeedingRuleRequest request = CreateValidRequest() with { PrivacyType = TorrentPrivacyType.Private };
+
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.CreateSeedingRule(client.Id, request));
+
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task UpdateSeedingRule_AmuleChangedToStopAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+        await _controller.CreateSeedingRule(client.Id, CreateValidRequest());
+        Guid ruleId = GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single().Id;
+
+        await Should.ThrowAsync<CustomValidationException>(
+            () => _controller.UpdateSeedingRule(ruleId, CreateValidRequest(action: SeedingRuleAction.Stop)));
+    }
+
+    [Fact]
+    public async Task DeleteSeedingRule_AmuleRule_RemovesIt()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+        await _controller.CreateSeedingRule(client.Id, CreateValidRequest());
+        Guid ruleId = GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single().Id;
+
+        IActionResult result = await _controller.DeleteSeedingRule(ruleId);
+
+        result.ShouldBeOfType<NoContentResult>();
+        _dataContext.AmuleSeedingRules.Count().ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_ActionOmitted_DefaultsToDelete()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
+        SeedingRuleRequest request = new()
+        {
+            Name = "Rule without an action",
+            Categories = ["movies"],
+            MaxRatio = 2.0,
+        };
+
+        IActionResult result = await _controller.CreateSeedingRule(client.Id, request);
+
+        GetCreatedRule(result).Action.ShouldBe(SeedingRuleAction.Delete);
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_UnknownAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
+        SeedingRuleRequest request = CreateValidRequest(action: SeedingRuleAction.Unknown);
+
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.CreateSeedingRule(client.Id, request));
+    }
+
+    [Fact]
+    public async Task CreateSeedingRule_UndefinedAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
+        SeedingRuleRequest request = CreateValidRequest(action: (SeedingRuleAction)5);
+
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.CreateSeedingRule(client.Id, request));
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -291,8 +444,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.UpdateSeedingRule(rule.Id, request);
 
-        var okResult = result.ShouldBeOfType<OkObjectResult>();
-        var updated = okResult.Value.ShouldBeOfType<QBitSeedingRule>();
+        SeedingRuleResponse updated = GetUpdatedRule(result);
         updated.Name.ShouldBe("Updated Name");
         updated.Categories.ShouldBe(new List<string> { "tv", "anime" });
     }
@@ -307,8 +459,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.UpdateSeedingRule(rule.Id, request);
 
-        var okResult = result.ShouldBeOfType<OkObjectResult>();
-        var updated = okResult.Value.ShouldBeOfType<QBitSeedingRule>();
+        SeedingRuleResponse updated = GetUpdatedRule(result);
         updated.Priority.ShouldBe(5);
     }
 
@@ -322,8 +473,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.UpdateSeedingRule(rule.Id, request);
 
-        var okResult = result.ShouldBeOfType<OkObjectResult>();
-        var updated = okResult.Value.ShouldBeOfType<QBitSeedingRule>();
+        SeedingRuleResponse updated = GetUpdatedRule(result);
         updated.TagsAny.ShouldBe(new List<string> { "new-tag" });
         updated.TagsAll.ShouldBe(new List<string> { "must-have" });
     }
@@ -338,8 +488,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.UpdateSeedingRule(rule.Id, request);
 
-        var okResult = result.ShouldBeOfType<OkObjectResult>();
-        var updated = okResult.Value.ShouldBeOfType<QBitSeedingRule>();
+        SeedingRuleResponse updated = GetUpdatedRule(result);
         updated.MinSeeders.ShouldBe(5);
     }
 
@@ -353,8 +502,7 @@ public class SeedingRulesControllerTests : IDisposable
 
         var result = await _controller.UpdateSeedingRule(rule.Id, request);
 
-        var okResult = result.ShouldBeOfType<OkObjectResult>();
-        var updated = okResult.Value.ShouldBeOfType<QBitSeedingRule>();
+        SeedingRuleResponse updated = GetUpdatedRule(result);
         updated.MaxInactiveDays.ShouldBe(30);
     }
 
@@ -376,7 +524,48 @@ public class SeedingRulesControllerTests : IDisposable
         // Both maxRatio and maxSeedTime negative → validation failure
         var request = CreateValidRequest(maxRatio: -1, maxSeedTime: -1);
 
-        await Should.ThrowAsync<ValidationException>(() => _controller.UpdateSeedingRule(rule.Id, request));
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.UpdateSeedingRule(rule.Id, request));
+    }
+
+    [Theory]
+    [InlineData(DownloadClientTypeName.qBittorrent)]
+    [InlineData(DownloadClientTypeName.Transmission)]
+    [InlineData(DownloadClientTypeName.Deluge)]
+    [InlineData(DownloadClientTypeName.uTorrent)]
+    [InlineData(DownloadClientTypeName.rTorrent)]
+    public async Task UpdateSeedingRule_ChangedToStopAction_ReturnsStopAction(DownloadClientTypeName typeName)
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, typeName, $"Test {typeName}");
+        await _controller.CreateSeedingRule(client.Id, CreateValidRequest());
+        Guid ruleId = GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single().Id;
+
+        IActionResult result = await _controller.UpdateSeedingRule(ruleId, CreateValidRequest(action: SeedingRuleAction.Stop));
+
+        result.ShouldBeOfType<OkObjectResult>();
+        SeedingRuleResponse rule = GetRulesFromOk(await _controller.GetSeedingRules(client.Id)).Single();
+        rule.Action.ShouldBe(SeedingRuleAction.Stop);
+    }
+
+    [Fact]
+    public async Task UpdateSeedingRule_UnknownAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
+        QBitSeedingRule rule = SeedingRulesTestDataFactory.AddQBitSeedingRule(_dataContext, client.Id);
+
+        SeedingRuleRequest request = CreateValidRequest(action: SeedingRuleAction.Unknown);
+
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.UpdateSeedingRule(rule.Id, request));
+    }
+
+    [Fact]
+    public async Task UpdateSeedingRule_UndefinedAction_ThrowsValidationException()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext);
+        QBitSeedingRule rule = SeedingRulesTestDataFactory.AddQBitSeedingRule(_dataContext, client.Id);
+
+        SeedingRuleRequest request = CreateValidRequest(action: (SeedingRuleAction)5);
+
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.UpdateSeedingRule(rule.Id, request));
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -416,6 +605,23 @@ public class SeedingRulesControllerTests : IDisposable
         rules[1].Priority.ShouldBe(2);
         rules[2].Name.ShouldBe("A");
         rules[2].Priority.ShouldBe(3);
+    }
+
+    [Fact]
+    public async Task ReorderSeedingRules_AmuleClient_AssignsSequentialPriorities()
+    {
+        DownloadClientConfig client = SeedingRulesTestDataFactory.AddDownloadClient(_dataContext, DownloadClientTypeName.Amule, "Test aMule");
+        await _controller.CreateSeedingRule(client.Id, CreateValidRequest(name: "A"));
+        await _controller.CreateSeedingRule(client.Id, CreateValidRequest(name: "B"));
+        List<SeedingRuleResponse> created = GetRulesFromOk(await _controller.GetSeedingRules(client.Id));
+
+        IActionResult result = await _controller.ReorderSeedingRules(
+            client.Id, new ReorderSeedingRulesRequest { OrderedIds = [created[1].Id, created[0].Id] });
+
+        result.ShouldBeOfType<NoContentResult>();
+        List<SeedingRuleResponse> rules = GetRulesFromOk(await _controller.GetSeedingRules(client.Id));
+        rules[0].Name.ShouldBe("B");
+        rules[1].Name.ShouldBe("A");
     }
 
     [Fact]

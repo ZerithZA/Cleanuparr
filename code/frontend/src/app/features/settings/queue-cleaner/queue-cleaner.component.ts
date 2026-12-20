@@ -10,6 +10,7 @@ import {
 } from '@ui';
 import { NgIcon } from '@ng-icons/core';
 import { QueueCleanerApi } from '@core/api/queue-cleaner.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
 import { QueueCleanerConfig, ScheduleOptions } from '@shared/models/queue-cleaner-config.model';
@@ -18,7 +19,8 @@ import { SlowRuleModalComponent } from './slow-rule-modal.component';
 import { StallRuleModalComponent } from './stall-rule-modal.component';
 import { ScheduleUnit, PatternMode } from '@shared/models/enums';
 import { HasPendingChanges } from '@core/guards/pending-changes.guard';
-import { DeferredLoader } from '@shared/utils/loading.util';
+import { createSettingsResource, saveSettings } from '@shared/utils/settings-resource.util';
+import { createDirtyTracker } from '@shared/utils/dirty-tracker.util';
 import { generateCronExpression, resolveSchedule } from '@shared/utils/schedule.util';
 import { analyzeCoverage } from './coverage-analysis.util';
 
@@ -48,6 +50,8 @@ interface QueueCleanerFormModel {
   failedPatterns: string[];
   failedPatternMode: PatternMode;
   failedChangeCategory: boolean;
+  failedForceImport: boolean;
+  failedForceImportMaxTries: number | null;
   metadataMaxStrikes: number | null;
   aiImportEnabled: boolean;
   aiImportOllamaUrl: string;
@@ -60,6 +64,20 @@ interface QueueCleanerFormModel {
   aiImportBreakerCooldownMinutes: number | null;
   aiImportSkipBudget: number | null;
   aiImportDecisionCacheTtlHours: number | null;
+  erroredMaxStrikes: number | null;
+  erroredIgnorePrivate: boolean;
+  erroredDeletePrivate: boolean;
+  erroredChangeCategory: boolean;
+}
+
+/**
+ * Every strike limit shares one rule: 0 disables the check and 3 is the lowest enabled value.
+ * The API rejects 1 and 2, so without this the form saves a value the server refuses.
+ */
+function strikeLimitError(strikes: number | null): { kind: string; message: string } | undefined {
+  return strikes !== null && strikes > 0 && strikes < 3
+    ? { kind: 'min', message: 'Minimum value is 3 (or 0 to disable)' }
+    : undefined;
 }
 
 @Component({
@@ -83,13 +101,13 @@ export class QueueCleanerComponent implements HasPendingChanges {
   private readonly stallModal = viewChild(StallRuleModalComponent);
   private readonly slowModal = viewChild(SlowRuleModalComponent);
 
-  private readonly savedSnapshot = signal('');
-
   readonly patternModeOptions = PATTERN_MODE_OPTIONS;
   readonly scheduleUnitOptions = SCHEDULE_UNIT_OPTIONS;
-  private readonly configResource = rxResource({
-    stream: () => this.api.getConfig(),
+  private readonly settings = createSettingsResource({
+    load: () => this.api.getConfig(),
+    errorMessage: 'Failed to load queue cleaner settings',
   });
+  private readonly configResource = this.settings.resource;
   private readonly stallRulesResource = rxResource({
     stream: () => this.api.getStallRules(),
     defaultValue: [] as StallRule[],
@@ -99,8 +117,8 @@ export class QueueCleanerComponent implements HasPendingChanges {
     defaultValue: [] as SlowRule[],
   });
 
-  readonly loader = new DeferredLoader();
-  readonly loadError = computed(() => !!this.configResource.error());
+  readonly loader = this.settings.loader;
+  readonly loadError = this.settings.loadError;
   readonly saving = signal(false);
   readonly saved = signal(false);
   readonly resettingBreaker = signal(false);
@@ -121,6 +139,8 @@ export class QueueCleanerComponent implements HasPendingChanges {
     failedPatterns: [],
     failedPatternMode: PatternMode.Exclude,
     failedChangeCategory: false,
+    failedForceImport: false,
+    failedForceImportMaxTries: 3,
     metadataMaxStrikes: 3,
     aiImportEnabled: false,
     aiImportOllamaUrl: '',
@@ -133,6 +153,10 @@ export class QueueCleanerComponent implements HasPendingChanges {
     aiImportBreakerCooldownMinutes: 15,
     aiImportSkipBudget: 3,
     aiImportDecisionCacheTtlHours: 24,
+    erroredMaxStrikes: 0,
+    erroredIgnorePrivate: false,
+    erroredDeletePrivate: false,
+    erroredChangeCategory: false,
   });
 
   readonly failedSubFieldsDisabled = computed(() => this.model().failedMaxStrikes === 0);
@@ -141,14 +165,31 @@ export class QueueCleanerComponent implements HasPendingChanges {
     this.failedSubFieldsDisabled() || this.model().failedIgnorePrivate
   );
 
+  readonly erroredSubFieldsDisabled = computed(() => this.model().erroredMaxStrikes === 0);
+
+  readonly erroredDeletePrivateDisabled = computed(() =>
+    this.erroredSubFieldsDisabled() || this.model().erroredIgnorePrivate
+  );
+
   readonly qcForm = form(this.model, (p) => {
     required(p.failedMaxStrikes, { message: 'This field is required' });
     min(p.failedMaxStrikes, 0, { message: 'Value cannot be negative' });
     max(p.failedMaxStrikes, 5000, { message: 'Value cannot exceed 5000' });
+    validate(p.failedMaxStrikes, ({ value }) => strikeLimitError(value()));
+
+    required(p.failedForceImportMaxTries, { message: 'This field is required' });
+    min(p.failedForceImportMaxTries, 1, { message: 'Value must be at least 1' });
+    max(p.failedForceImportMaxTries, 5000, { message: 'Value cannot exceed 5000' });
 
     required(p.metadataMaxStrikes, { message: 'This field is required' });
     min(p.metadataMaxStrikes, 0, { message: 'Value cannot be negative' });
     max(p.metadataMaxStrikes, 5000, { message: 'Value cannot exceed 5000' });
+    validate(p.metadataMaxStrikes, ({ value }) => strikeLimitError(value()));
+
+    required(p.erroredMaxStrikes, { message: 'This field is required' });
+    min(p.erroredMaxStrikes, 0, { message: 'Value cannot be negative' });
+    max(p.erroredMaxStrikes, 5000, { message: 'Value cannot exceed 5000' });
+    validate(p.erroredMaxStrikes, ({ value }) => strikeLimitError(value()));
 
     validate(p.scheduleEvery, ({ value, valueOf }) => {
       if (!valueOf(p.enabled) || valueOf(p.useAdvancedScheduling)) {
@@ -207,6 +248,11 @@ export class QueueCleanerComponent implements HasPendingChanges {
 
     required(p.aiImportDecisionCacheTtlHours, { message: 'This field is required' });
     min(p.aiImportDecisionCacheTtlHours, 1, { message: 'Value must be at least 1' });
+    disabled(p.failedForceImportMaxTries, () => !this.model().failedForceImport);
+
+    disabled(p.erroredIgnorePrivate, () => this.erroredSubFieldsDisabled());
+    disabled(p.erroredChangeCategory, () => this.erroredSubFieldsDisabled());
+    disabled(p.erroredDeletePrivate, () => this.erroredDeletePrivateDisabled());
   });
 
   readonly scheduleIntervalOptions = computed(() => {
@@ -215,23 +261,29 @@ export class QueueCleanerComponent implements HasPendingChanges {
   });
 
   // UI-only expansion state
-  readonly failedExpanded = signal(true);
+  readonly failedExpanded = signal(false);
   readonly metadataExpanded = signal(false);
   readonly aiImportExpanded = signal(false);
+  readonly erroredExpanded = signal(false);
 
   // Stall rules
-  readonly stallRules = computed(() => this.stallRulesResource.value());
+  readonly stallRules = computed(() => (this.stallRulesResource.hasValue() ? this.stallRulesResource.value() : []));
   readonly stallRulesLoading = computed(() => this.stallRulesResource.isLoading());
   readonly stallExpanded = signal(false);
   readonly stallModalVisible = signal(false);
   readonly editingStallRule = signal<StallRule | null>(null);
 
   // Slow rules
-  readonly slowRules = computed(() => this.slowRulesResource.value());
+  readonly slowRules = computed(() => (this.slowRulesResource.hasValue() ? this.slowRulesResource.value() : []));
   readonly slowRulesLoading = computed(() => this.slowRulesResource.isLoading());
   readonly slowExpanded = signal(false);
   readonly slowModalVisible = signal(false);
   readonly editingSlowRule = signal<SlowRule | null>(null);
+
+  readonly usenetExpanded = signal(false);
+
+  private readonly dirtyTracker = createDirtyTracker(this.model);
+  readonly dirty = this.dirtyTracker.dirty;
 
   constructor() {
     effect(() => {
@@ -256,6 +308,20 @@ export class QueueCleanerComponent implements HasPendingChanges {
       const m = this.model();
       if (m.failedChangeCategory && m.failedDeletePrivate) {
         untracked(() => this.model.update(mm => ({ ...mm, failedDeletePrivate: false })));
+      }
+    });
+
+    effect(() => {
+      const m = this.model();
+      if (m.erroredIgnorePrivate && m.erroredDeletePrivate) {
+        untracked(() => this.model.update(mm => ({ ...mm, erroredDeletePrivate: false })));
+      }
+    });
+
+    effect(() => {
+      const m = this.model();
+      if (m.erroredChangeCategory && m.erroredDeletePrivate) {
+        untracked(() => this.model.update(mm => ({ ...mm, erroredDeletePrivate: false })));
       }
     });
 
@@ -285,6 +351,8 @@ export class QueueCleanerComponent implements HasPendingChanges {
           failedPatterns: config.failedImport.patterns ?? [],
           failedPatternMode: config.failedImport.patternMode ?? PatternMode.Exclude,
           failedChangeCategory: config.failedImport.changeCategory ?? false,
+          failedForceImport: config.failedImport.forceImport,
+          failedForceImportMaxTries: config.failedImport.forceImportMaxTries,
           metadataMaxStrikes: config.downloadingMetadataMaxStrikes,
           aiImportEnabled: config.aiImport.enabled,
           aiImportOllamaUrl: config.aiImport.ollamaUrl ?? '',
@@ -297,34 +365,26 @@ export class QueueCleanerComponent implements HasPendingChanges {
           aiImportBreakerCooldownMinutes: config.aiImport.breakerCooldownMinutes || 15,
           aiImportSkipBudget: config.aiImport.skipBudget ?? 3,
           aiImportDecisionCacheTtlHours: config.aiImport.decisionCacheTtlHours || 24,
+          erroredMaxStrikes: config.errored.maxStrikes,
+          erroredIgnorePrivate: config.errored.ignorePrivate,
+          erroredDeletePrivate: config.errored.deletePrivate,
+          erroredChangeCategory: config.errored.changeCategory,
         });
-        this.savedSnapshot.set(this.buildSnapshot());
+        this.dirtyTracker.markSaved();
       });
     });
 
     effect(() => {
-      if (this.configResource.error()) {
-        this.toast.error('Failed to load queue cleaner settings');
+      const err = this.stallRulesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load stall rules: ${err.message}`);
       }
     });
 
     effect(() => {
-      if (this.configResource.isLoading()) {
-        this.loader.start();
-      } else {
-        this.loader.stop();
-      }
-    });
-
-    effect(() => {
-      if (this.stallRulesResource.error()) {
-        this.toast.error('Failed to load stall rules');
-      }
-    });
-
-    effect(() => {
-      if (this.slowRulesResource.error()) {
-        this.toast.error('Failed to load slow rules');
+      const err = this.slowRulesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load slow rules: ${err.message}`);
       }
     });
   }
@@ -350,7 +410,7 @@ export class QueueCleanerComponent implements HasPendingChanges {
   private config: QueueCleanerConfig | null = null;
 
   retry(): void {
-    this.configResource.reload();
+    this.settings.retry();
     this.stallRulesResource.reload();
     this.slowRulesResource.reload();
   }
@@ -378,7 +438,7 @@ export class QueueCleanerComponent implements HasPendingChanges {
         this.toast.success('Stall rule deleted');
         this.stallRulesResource.reload();
       },
-      error: () => this.toast.error('Failed to delete stall rule'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
@@ -405,7 +465,7 @@ export class QueueCleanerComponent implements HasPendingChanges {
         this.toast.success('Slow rule deleted');
         this.slowRulesResource.reload();
       },
-      error: () => this.toast.error('Failed to delete slow rule'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
@@ -419,7 +479,6 @@ export class QueueCleanerComponent implements HasPendingChanges {
       : generateCronExpression(jobSchedule);
 
     const config: QueueCleanerConfig = {
-      ...this.config,
       enabled: m.enabled,
       useAdvancedScheduling: m.useAdvancedScheduling,
       cronExpression,
@@ -433,6 +492,8 @@ export class QueueCleanerComponent implements HasPendingChanges {
         patterns: m.failedPatterns,
         patternMode: m.failedPatternMode,
         changeCategory: m.failedChangeCategory,
+        forceImport: m.failedForceImport,
+        forceImportMaxTries: m.failedForceImportMaxTries ?? 3,
       },
       aiImport: {
         enabled: m.aiImportEnabled,
@@ -448,21 +509,21 @@ export class QueueCleanerComponent implements HasPendingChanges {
         targetMessagePrefix: m.aiImportTargetMessagePrefix,
       },
       downloadingMetadataMaxStrikes: m.metadataMaxStrikes ?? 3,
+      errored: {
+        maxStrikes: m.erroredMaxStrikes ?? 0,
+        ignorePrivate: m.erroredIgnorePrivate,
+        deletePrivate: m.erroredChangeCategory ? false : m.erroredDeletePrivate,
+        changeCategory: m.erroredChangeCategory,
+      },
     };
 
-    this.saving.set(true);
-    this.api.updateConfig(config).subscribe({
-      next: () => {
-        this.toast.success('Queue cleaner settings saved');
-        this.saving.set(false);
-        this.saved.set(true);
-        setTimeout(() => this.saved.set(false), 1500);
-        this.savedSnapshot.set(this.buildSnapshot());
-      },
-      error: () => {
-        this.toast.error('Failed to save queue cleaner settings');
-        this.saving.set(false);
-      },
+    saveSettings({
+      request: this.api.updateConfig(config),
+      toast: this.toast,
+      saving: this.saving,
+      saved: this.saved,
+      successMessage: 'Queue cleaner settings saved',
+      onSaved: () => this.dirtyTracker.markSaved(m),
     });
   }
 
@@ -494,15 +555,6 @@ export class QueueCleanerComponent implements HasPendingChanges {
       },
     });
   }
-
-  private buildSnapshot(): string {
-    return JSON.stringify(this.model());
-  }
-
-  readonly dirty = computed(() => {
-    const saved = this.savedSnapshot();
-    return saved !== '' && saved !== this.buildSnapshot();
-  });
 
   hasPendingChanges(): boolean {
     return this.dirty()

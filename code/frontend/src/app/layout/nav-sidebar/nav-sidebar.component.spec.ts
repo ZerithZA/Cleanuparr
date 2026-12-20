@@ -5,6 +5,7 @@ import { AppStatus } from '@core/models/app-status.model';
 import { AppHubService } from '@core/realtime/app-hub.service';
 import { AuthService } from '@core/auth/auth.service';
 import { NavSidebarComponent } from './nav-sidebar.component';
+import { ROUTES } from '@shared/routes';
 
 interface Harness {
   fixture: ComponentFixture<NavSidebarComponent>;
@@ -18,7 +19,7 @@ describe('NavSidebarComponent', () => {
   });
 
   function setup(status: AppStatus | null = null): Harness {
-    vi.stubGlobal('matchMedia', () => ({ matches: false }));
+    vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }));
     const appStatus = signal(status);
     const logouts: number[] = [];
 
@@ -47,12 +48,12 @@ describe('NavSidebarComponent', () => {
     fixture.detectChanges();
 
     expect(link(fixture, '/settings/general').classList).toContain('sidebar__item--active');
-    expect(link(fixture, '/dashboard').classList).not.toContain('sidebar__item--active');
+    expect(link(fixture, ROUTES.dashboard).classList).not.toContain('sidebar__item--active');
 
-    await router.navigateByUrl('/dashboard');
+    await router.navigateByUrl(ROUTES.dashboard);
     fixture.detectChanges();
 
-    expect(link(fixture, '/dashboard').classList).toContain('sidebar__item--active');
+    expect(link(fixture, ROUTES.dashboard).classList).toContain('sidebar__item--active');
     expect(link(fixture, '/settings/general').classList).not.toContain('sidebar__item--active');
   });
 
@@ -99,26 +100,35 @@ describe('NavSidebarComponent', () => {
     expect(fixture.nativeElement.querySelector('.sidebar__version')).toBeNull();
     expect(fixture.nativeElement.querySelector('.sidebar__update')).toBeNull();
     expect(link(fixture, '/settings/general')).not.toBeNull();
-    expect(link(fixture, '/settings/arr/sonarr')).not.toBeNull();
+    expect(link(fixture, '/settings/arr')).not.toBeNull();
   });
 
-  it('hides the grouped items when a section is folded away', () => {
+  it('hides the settings items when the settings section is folded away', () => {
     const { fixture } = setup();
     const component = fixture.componentInstance;
-
-    component.toggleMediaApps();
-    fixture.detectChanges();
-
-    expect(component.mediaAppsExpanded()).toBe(false);
-    expect(link(fixture, '/settings/arr/sonarr')).toBeNull();
-    expect(link(fixture, '/settings/general')).not.toBeNull();
 
     component.toggleSettings();
     fixture.detectChanges();
 
     expect(component.settingsExpanded()).toBe(false);
     expect(link(fixture, '/settings/general')).toBeNull();
-    expect(link(fixture, '/dashboard')).not.toBeNull();
+    expect(link(fixture, '/settings/arr')).toBeNull();
+    expect(link(fixture, ROUTES.dashboard)).not.toBeNull();
+  });
+
+  it('flips aria-expanded on the Settings toggle when clicked', () => {
+    const { fixture } = setup();
+    const toggle = (): HTMLButtonElement => fixture.nativeElement.querySelector('.sidebar__section-toggle');
+
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
+
+    toggle().click();
+    fixture.detectChanges();
+    expect(toggle().getAttribute('aria-expanded')).toBe('false');
+
+    toggle().click();
+    fixture.detectChanges();
+    expect(toggle().getAttribute('aria-expanded')).toBe('true');
   });
 
   it('announces a nav click only on mobile and signs the user out on request', () => {

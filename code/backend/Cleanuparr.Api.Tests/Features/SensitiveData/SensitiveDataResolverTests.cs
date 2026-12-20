@@ -2,7 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using Cleanuparr.Api.Json;
 using Cleanuparr.Domain.Enums;
-using Cleanuparr.Infrastructure.Features.Arr.Dtos;
+using Cleanuparr.Api.Features.Arr.Contracts.Responses;
 using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.Notification;
@@ -74,7 +74,7 @@ public class SensitiveDataResolverTests
     public void ArrInstance_NullApiKey_RemainsNull()
     {
         // ApiKey is required, but let's test with the DTO which might handle null
-        var dto = new ArrInstanceDto
+        var dto = new ArrInstanceResponse
         {
             Name = "Sonarr",
             Url = "http://sonarr:8989",
@@ -90,12 +90,12 @@ public class SensitiveDataResolverTests
 
     #endregion
 
-    #region ArrInstanceDto
+    #region ArrInstanceResponse
 
     [Fact]
     public void ArrInstanceDto_ApiKey_IsMasked()
     {
-        var dto = new ArrInstanceDto
+        var dto = new ArrInstanceResponse
         {
             Id = Guid.NewGuid(),
             Name = "Radarr",
@@ -322,6 +322,85 @@ public class SensitiveDataResolverTests
 
         doc.RootElement.GetProperty("applicationToken").GetString().ShouldBe(Placeholder);
         doc.RootElement.GetProperty("serverUrl").GetString().ShouldBe("https://gotify.example.com");
+    }
+
+    #endregion
+
+    #region WebhookConfig
+
+    [Fact]
+    public void WebhookConfig_Url_IsMasked()
+    {
+        WebhookConfig config = new WebhookConfig { Url = "http://homeassistant.local:8123/api/webhook/secret-id" };
+
+        string json = JsonSerializer.Serialize(config, _options);
+        JsonDocument doc = JsonDocument.Parse(json);
+
+        doc.RootElement.GetProperty("url").GetString().ShouldBe(Placeholder);
+    }
+
+    [Fact]
+    public void WebhookConfig_HeaderValues_AreMasked_AndNamesKept()
+    {
+        WebhookConfig config = new WebhookConfig
+        {
+            Url = "http://homeassistant.local:8123/api/webhook/secret-id",
+            Headers = ["X-Api-Key: secret", "Authorization: Bearer abc:def"]
+        };
+
+        string json = JsonSerializer.Serialize(config, _options);
+        JsonDocument doc = JsonDocument.Parse(json);
+
+        doc.RootElement.GetProperty("headers").EnumerateArray().Select(h => h.GetString()).ToArray()
+            .ShouldBe([$"X-Api-Key: {Placeholder}", $"Authorization: {Placeholder}"]);
+        json.ShouldNotContain("secret");
+        json.ShouldNotContain("abc:def");
+    }
+
+    [Fact]
+    public void WebhookConfig_NoHeaders_SerializesAnEmptyList()
+    {
+        WebhookConfig config = new WebhookConfig { Url = "http://homeassistant.local:8123/api/webhook/secret-id" };
+
+        string json = JsonSerializer.Serialize(config, _options);
+        JsonDocument doc = JsonDocument.Parse(json);
+
+        doc.RootElement.GetProperty("headers").GetArrayLength().ShouldBe(0);
+    }
+
+    #endregion
+
+    #region EmailConfig
+
+    [Fact]
+    public void EmailConfig_Password_IsMasked()
+    {
+        EmailConfig config = new EmailConfig
+        {
+            Host = "smtp.example.com",
+            Username = "user",
+            Password = "smtp-secret",
+            From = "cleanuparr@example.com",
+            To = ["admin@example.com"]
+        };
+
+        string json = JsonSerializer.Serialize(config, _options);
+        JsonDocument doc = JsonDocument.Parse(json);
+
+        doc.RootElement.GetProperty("password").GetString().ShouldBe(Placeholder);
+        doc.RootElement.GetProperty("host").GetString().ShouldBe("smtp.example.com");
+        json.ShouldNotContain("smtp-secret");
+    }
+
+    [Fact]
+    public void EmailConfig_NoPassword_StaysNull()
+    {
+        EmailConfig config = new EmailConfig { Host = "smtp.example.com" };
+
+        string json = JsonSerializer.Serialize(config, _options);
+        JsonDocument doc = JsonDocument.Parse(json);
+
+        doc.RootElement.GetProperty("password").ValueKind.ShouldBe(JsonValueKind.Null);
     }
 
     #endregion

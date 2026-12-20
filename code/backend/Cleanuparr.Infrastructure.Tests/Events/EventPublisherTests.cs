@@ -2,16 +2,16 @@ using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Events;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.Notifications;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Events;
 using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Persistence.Providers;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Time.Testing;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
 using Shouldly;
@@ -22,10 +22,9 @@ namespace Cleanuparr.Infrastructure.Tests.Events;
 public class EventPublisherTests : IDisposable
 {
     private readonly EventsContext _context;
-    private readonly IHubContext<AppHub> _hubContext;
     private readonly INotificationPublisher _notificationPublisher;
     private readonly IDryRunInterceptor _dryRunInterceptor;
-    private readonly IClientProxy _clientProxy;
+    private readonly IEventNotifier _eventNotifier;
     private readonly EventPublisher _publisher;
 
     public EventPublisherTests()
@@ -38,26 +37,21 @@ public class EventPublisherTests : IDisposable
         _context = new EventsContext(options);
 
         // Setup mocks
-        _hubContext = Substitute.For<IHubContext<AppHub>>();
         _notificationPublisher = Substitute.For<INotificationPublisher>();
         _dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
-        _clientProxy = Substitute.For<IClientProxy>();
-
-        // Setup HubContext to return client proxy
-        var clients = Substitute.For<IHubClients>();
-        clients.All.Returns(_clientProxy);
-        _hubContext.Clients.Returns(clients);
+        _eventNotifier = Substitute.For<IEventNotifier>();
 
         // Setup dry run interceptor to report dry run as disabled by default
         _dryRunInterceptor.IsDryRunEnabled().Returns(false);
 
         _publisher = new EventPublisher(
             _context,
-            _hubContext,
+            _eventNotifier,
             Substitute.For<ILogger<EventPublisher>>(),
             _notificationPublisher,
             _dryRunInterceptor,
-            new SqliteDatabaseProvider());
+            new SqliteDatabaseProvider(),
+            TimeProvider.System);
 
         // Setup JobRunId in context for tests
         ContextProvider.SetJobRunId(Guid.NewGuid());
@@ -113,6 +107,19 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
+    public async Task PublishAsync_WithUppercaseItemHash_StoresItLowercase()
+    {
+        // Act
+        await _publisher.PublishAsync(EventType.StalledStrike, "Strike received", EventSeverity.Warning,
+            configure: e => e.ItemHash = "ABC123");
+
+        // Assert: the column holds the canonical casing, whatever the arr reported
+        AppEvent? savedEvent = await _context.Events.AsNoTracking().FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.ItemHash.ShouldBe("abc123");
+    }
+
+    [Fact]
     public async Task PublishAsync_WithTrackingId_SavesTrackingId()
     {
         // Arrange
@@ -131,7 +138,7 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
-    public async Task PublishAsync_NotifiesSignalRClients()
+    public async Task PublishAsync_NotifiesConnectedClients()
     {
         // Arrange
         var eventType = EventType.CategoryChanged;
@@ -142,25 +149,19 @@ public class EventPublisherTests : IDisposable
         await _publisher.PublishAsync(eventType, message, severity);
 
         // Assert
-        await _clientProxy.Received(1).SendCoreAsync(
-            "EventReceived",
-            Arg.Is<object[]>(args => args.Length == 1 && args[0] is AppEvent),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.Received(1).NotifyEventAsync(Arg.Any<AppEvent>());
     }
 
     [Fact]
-    public async Task PublishAsync_WhenSignalRFails_LogsError()
+    public async Task PublishAsync_WhenTheNotifierFails_LogsError()
     {
         // Arrange
         var eventType = EventType.QueueItemDeleted;
         var message = "Test message";
         var severity = EventSeverity.Important;
 
-        _clientProxy.SendCoreAsync(
-                Arg.Any<string>(),
-                Arg.Any<object[]>(),
-                Arg.Any<CancellationToken>())
-            .ThrowsAsync(new Exception("SignalR connection failed"));
+        _eventNotifier.NotifyEventAsync(Arg.Any<AppEvent>())
+            .ThrowsAsync(new Exception("hub connection failed"));
 
         // Act - should not throw
         await _publisher.PublishAsync(eventType, message, severity);
@@ -231,7 +232,7 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
-    public async Task PublishManualAsync_NotifiesSignalRClients()
+    public async Task PublishManualAsync_NotifiesConnectedClients()
     {
         // Arrange
         var message = "Manual event";
@@ -241,10 +242,7 @@ public class EventPublisherTests : IDisposable
         await _publisher.PublishManualAsync(ManualEventType.RecurringDownload, message, severity);
 
         // Assert
-        await _clientProxy.Received(1).SendCoreAsync(
-            "ManualEventReceived",
-            Arg.Is<object[]>(args => args.Length == 1 && args[0] is ManualEvent),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.Received(1).NotifyManualEventAsync(Arg.Any<ManualEvent>());
     }
 
     #endregion
@@ -519,6 +517,36 @@ public class EventPublisherTests : IDisposable
 
     #endregion
 
+    #region PublishForceImported Tests
+
+    [Fact]
+    public async Task PublishForceImported_SavesTheEvent()
+    {
+        // Act
+        await _publisher.PublishForceImported("Show.S01E01", "abc123");
+
+        // Assert
+        var savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.EventType.ShouldBe(EventType.ForceImported);
+        savedEvent.Severity.ShouldBe(EventSeverity.Important);
+        savedEvent.ItemTitle.ShouldBe("Show.S01E01");
+        savedEvent.ItemHash.ShouldBe("abc123");
+        savedEvent.Message.ShouldBe("Imported a download the arr had blocked");
+    }
+
+    [Fact]
+    public async Task PublishForceImported_SendsNotification()
+    {
+        // Act
+        await _publisher.PublishForceImported("Show.S01E01", "abc123");
+
+        // Assert
+        await _notificationPublisher.Received(1).NotifyForceImported();
+    }
+
+    #endregion
+
     #region PublishDownloadCleaned Tests
 
     [Fact]
@@ -565,6 +593,140 @@ public class EventPublisherTests : IDisposable
 
         // Assert
         await _notificationPublisher.Received(1).NotifyDownloadCleaned(ratio, seedingTime, categoryName, reason);
+    }
+
+    #endregion
+
+    #region PublishOrphanedFile Tests
+
+    [Fact]
+    public async Task PublishOrphanedFileMoved_SavesEventWithPathsAndClientContext()
+    {
+        // Arrange
+        Guid clientId = Guid.NewGuid();
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientId, clientId);
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientName, "qBit");
+
+        // Act
+        await _publisher.PublishOrphanedFileMoved("/data/Movie", "/orphaned/Movie_1");
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.EventType.ShouldBe(EventType.OrphanedFileMoved);
+        savedEvent.Severity.ShouldBe(EventSeverity.Important);
+        savedEvent.Message.ShouldBe("Moved orphaned entry to the orphaned directory");
+        savedEvent.ItemTitle.ShouldBe("Movie");
+        savedEvent.OrphanedSourcePath.ShouldBe("/data/Movie");
+        savedEvent.OrphanedDestinationPath.ShouldBe("/orphaned/Movie_1");
+        savedEvent.DownloadClientId.ShouldBe(clientId);
+        savedEvent.DownloadClientName.ShouldBe("qBit");
+        await _notificationPublisher.Received(1).NotifyOrphanedFileMoved("/data/Movie", "/orphaned/Movie_1");
+    }
+
+    [Fact]
+    public async Task PublishOrphanedFileMoved_WhenDryRunEnabled_SetsIsDryRunTrue()
+    {
+        // Arrange
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act
+        await _publisher.PublishOrphanedFileMoved("/data/Movie", "/orphaned/Movie");
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.IsDryRun.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task PublishOrphanedFilePurged_SavesEventWithPathAndClientContext()
+    {
+        // Arrange
+        Guid clientId = Guid.NewGuid();
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientId, clientId);
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientName, "qBit");
+
+        // Act
+        await _publisher.PublishOrphanedFilePurged("/orphaned/Movie", 72);
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.EventType.ShouldBe(EventType.OrphanedFilePurged);
+        savedEvent.Severity.ShouldBe(EventSeverity.Important);
+        savedEvent.Message.ShouldBe("Purged orphaned entry older than 72h");
+        savedEvent.ItemTitle.ShouldBe("Movie");
+        savedEvent.OrphanedSourcePath.ShouldBe("/orphaned/Movie");
+        savedEvent.OrphanedDestinationPath.ShouldBeNull();
+        savedEvent.DownloadClientId.ShouldBe(clientId);
+        savedEvent.DownloadClientName.ShouldBe("qBit");
+        await _notificationPublisher.Received(1).NotifyOrphanedFilePurged("/orphaned/Movie", 72);
+    }
+
+    [Fact]
+    public async Task PublishOrphanedFilePurged_WhenDryRunEnabled_SetsIsDryRunTrue()
+    {
+        // Arrange
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act
+        await _publisher.PublishOrphanedFilePurged("/orphaned/Movie", 72);
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.IsDryRun.ShouldBeTrue();
+    }
+
+    #endregion
+
+    #region PublishDownloadStopped Tests
+
+    [Fact]
+    public async Task PublishDownloadStopped_SavesEventWithContextData()
+    {
+        // Arrange
+        ContextProvider.Set(ContextProvider.Keys.ItemName, "Stopped Download");
+        ContextProvider.Set(ContextProvider.Keys.Hash, "ghi789");
+
+        // Act
+        await _publisher.PublishDownloadStopped(
+            ratio: 2.5,
+            seedingTime: TimeSpan.FromHours(48),
+            categoryName: "movies",
+            reason: CleanReason.MaxSeedTimeReached);
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.EventType.ShouldBe(EventType.DownloadStopped);
+        savedEvent.Severity.ShouldBe(EventSeverity.Important);
+        savedEvent.ItemTitle.ShouldBe("Stopped Download");
+        savedEvent.ItemHash.ShouldBe("ghi789");
+        savedEvent.CleanedCategory.ShouldBe("movies");
+        savedEvent.SeedRatio.ShouldBe(2.5);
+        savedEvent.SeedingTimeHours.ShouldBe(48.0);
+        savedEvent.CleanReason.ShouldBe(CleanReason.MaxSeedTimeReached);
+    }
+
+    [Fact]
+    public async Task PublishDownloadStopped_SendsNotification()
+    {
+        // Arrange
+        ContextProvider.Set(ContextProvider.Keys.ItemName, "Test");
+        ContextProvider.Set(ContextProvider.Keys.Hash, "xyz");
+
+        double ratio = 1.5;
+        TimeSpan seedingTime = TimeSpan.FromHours(24);
+        string categoryName = "tv";
+        CleanReason reason = CleanReason.MaxRatioReached;
+
+        // Act
+        await _publisher.PublishDownloadStopped(ratio, seedingTime, categoryName, reason);
+
+        // Assert
+        await _notificationPublisher.Received(1).NotifyDownloadStopped(ratio, seedingTime, categoryName, reason);
     }
 
     #endregion
@@ -710,6 +872,19 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
+    public async Task PublishSearchTriggered_StoresContentKind()
+    {
+        // Act
+        await _publisher.PublishSearchTriggered(
+            "Show S00E01", SeekerSearchType.Proactive, SeekerSearchReason.Missing, contentKind: SeekerContentKind.Special);
+
+        // Assert
+        var savedEvent = await _context.Events.FirstOrDefaultAsync();
+        savedEvent.ShouldNotBeNull();
+        savedEvent.ContentKind.ShouldBe(SeekerContentKind.Special);
+    }
+
+    [Fact]
     public async Task PublishSearchStarted_UpdatesStatusWithoutCompletingTheEvent()
     {
         // Arrange
@@ -749,10 +924,7 @@ public class EventPublisherTests : IDisposable
         await _publisher.PublishSearchStarted(Guid.NewGuid());
 
         // Assert
-        await _clientProxy.DidNotReceive().SendCoreAsync(
-            Arg.Any<string>(),
-            Arg.Any<object[]>(),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.DidNotReceive().NotifyEventAsync(Arg.Any<AppEvent>());
     }
 
     [Fact]
@@ -764,7 +936,7 @@ public class EventPublisherTests : IDisposable
 
         Guid completedEventId = await _publisher.PublishSearchTriggered("Completed", SeekerSearchType.Proactive, SeekerSearchReason.Missing);
         await _publisher.PublishSearchCompleted(completedEventId, SearchCommandStatus.Completed, InstanceType.Radarr, "http://radarr");
-        _clientProxy.ClearReceivedCalls();
+        _eventNotifier.ClearReceivedCalls();
 
         // Act
         int failed = await _publisher.FailStrandedSearchEvents(arrInstanceId);
@@ -772,10 +944,7 @@ public class EventPublisherTests : IDisposable
         // Assert
         failed.ShouldBe(0);
 
-        await _clientProxy.DidNotReceive().SendCoreAsync(
-            Arg.Any<string>(),
-            Arg.Any<object[]>(),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.DidNotReceive().NotifyEventAsync(Arg.Any<AppEvent>());
     }
 
     [Fact]
@@ -875,16 +1044,13 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
-    public async Task PublishSearchTriggered_NotifiesSignalRClients()
+    public async Task PublishSearchTriggered_NotifiesConnectedClients()
     {
         // Act
         await _publisher.PublishSearchTriggered("Movie A", SeekerSearchType.Proactive, SeekerSearchReason.Missing);
 
         // Assert
-        await _clientProxy.Received(1).SendCoreAsync(
-            "EventReceived",
-            Arg.Is<object[]>(args => args.Length == 1 && args[0] is AppEvent),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.Received(1).NotifyEventAsync(Arg.Any<AppEvent>());
     }
 
     [Fact]
@@ -989,22 +1155,19 @@ public class EventPublisherTests : IDisposable
     }
 
     [Fact]
-    public async Task PublishSearchCompleted_NotifiesSignalRClients()
+    public async Task PublishSearchCompleted_NotifiesConnectedClients()
     {
         // Arrange
         Guid eventId = await _publisher.PublishSearchTriggered("Movie A", SeekerSearchType.Proactive, SeekerSearchReason.Missing);
 
         // Reset mock to only capture the completion call
-        _clientProxy.ClearReceivedCalls();
+        _eventNotifier.ClearReceivedCalls();
 
         // Act
         await _publisher.PublishSearchCompleted(eventId, SearchCommandStatus.Completed, InstanceType.Radarr, "http://localhost:7878");
 
         // Assert
-        await _clientProxy.Received(1).SendCoreAsync(
-            "EventReceived",
-            Arg.Is<object[]>(args => args.Length == 1 && args[0] is AppEvent),
-            Arg.Any<CancellationToken>());
+        await _eventNotifier.Received(1).NotifyEventAsync(Arg.Any<AppEvent>());
     }
 
     [Fact]
@@ -1034,6 +1197,164 @@ public class EventPublisherTests : IDisposable
         // Assert
         await _notificationPublisher.DidNotReceive().NotifySearchItemGrabbed(
             Arg.Any<string>(), Arg.Any<List<string>>(), Arg.Any<InstanceType>(), Arg.Any<string>());
+    }
+
+    #endregion
+
+    #region PublishSeekerCycleCompleted Tests
+
+    private async Task SeedSearchTriggered(Guid cycleId, SeekerSearchReason reason, bool grabbed)
+    {
+        _context.Events.Add(new AppEvent
+        {
+            EventType = EventType.SearchTriggered,
+            Message = "Search triggered",
+            Severity = EventSeverity.Information,
+            CycleId = cycleId,
+            SearchReason = reason,
+            GrabbedItems = grabbed ? ["Release A"] : []
+        });
+        await _context.SaveChangesAsync();
+    }
+
+    private static SeekerCycle CreateCompletedCycle(bool isDryRun = false)
+    {
+        DateTimeOffset startedAt = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        return new SeekerCycle
+        {
+            StartedAt = startedAt,
+            CompletedAt = startedAt.AddHours(5).AddMinutes(30),
+            SearchedUnits = 120,
+            GrabbedUnits = 14,
+            IsDryRun = isDryRun
+        };
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_SavesEventAndNotifies()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle();
+
+        // Act
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.SingleOrDefaultAsync(e => e.EventType == EventType.SeekerCycleCompleted);
+        savedEvent.ShouldNotBeNull();
+        savedEvent.CycleId.ShouldBe(cycle.Id);
+        await _notificationPublisher.Received(1).NotifySeekerCycleCompleted(
+            "Radarr Main", TimeSpan.FromHours(5.5), 120, 14, 0);
+    }
+
+    private EventPublisher CreatePublisher(TimeProvider timeProvider)
+    {
+        return new EventPublisher(
+            _context,
+            _eventNotifier,
+            Substitute.For<ILogger<EventPublisher>>(),
+            _notificationPublisher,
+            _dryRunInterceptor,
+            new SqliteDatabaseProvider(),
+            timeProvider);
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_CalledTwiceForSameCycle_PublishesOnce()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle();
+
+        // Act
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        (await _context.Events.CountAsync(e => e.EventType == EventType.SeekerCycleCompleted)).ShouldBe(1);
+        await _notificationPublisher.Received(1).NotifySeekerCycleCompleted(
+            Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<int>(), Arg.Any<int>());
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_WhenCycleAlreadyNotified_PublishesNothing()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle();
+        cycle.NotifiedAt = new DateTimeOffset(2026, 1, 2, 0, 0, 0, TimeSpan.Zero);
+
+        // Act
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        (await _context.Events.CountAsync(e => e.EventType == EventType.SeekerCycleCompleted)).ShouldBe(0);
+        await _notificationPublisher.DidNotReceive().NotifySeekerCycleCompleted(
+            Arg.Any<string>(), Arg.Any<TimeSpan>(), Arg.Any<int>(), Arg.Any<int>(), Arg.Any<int>());
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_SetsNotifiedAtToCurrentTime()
+    {
+        // Arrange
+        FakeTimeProvider timeProvider = new(new DateTimeOffset(2026, 3, 1, 12, 0, 0, TimeSpan.Zero));
+        EventPublisher publisher = CreatePublisher(timeProvider);
+        SeekerCycle cycle = CreateCompletedCycle();
+
+        // Act
+        await publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        cycle.NotifiedAt.ShouldBe(timeProvider.GetUtcNow());
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_WithoutCompletedAt_UsesCurrentTimeForDuration()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle();
+        cycle.CompletedAt = null;
+        FakeTimeProvider timeProvider = new(cycle.StartedAt.AddHours(2));
+        EventPublisher publisher = CreatePublisher(timeProvider);
+
+        // Act
+        await publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        await _notificationPublisher.Received(1).NotifySeekerCycleCompleted(
+            "Radarr Main", TimeSpan.FromHours(2), 120, 14, 0);
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_CountsOnlyGrabbedUpgradeSearchesOfThisCycle()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle();
+        await SeedSearchTriggered(cycle.Id, SeekerSearchReason.QualityCutoffNotMet, grabbed: true);
+        await SeedSearchTriggered(cycle.Id, SeekerSearchReason.CustomFormatScoreBelowCutoff, grabbed: true);
+        await SeedSearchTriggered(cycle.Id, SeekerSearchReason.Missing, grabbed: true);
+        await SeedSearchTriggered(cycle.Id, SeekerSearchReason.QualityCutoffNotMet, grabbed: false);
+        await SeedSearchTriggered(Guid.NewGuid(), SeekerSearchReason.QualityCutoffNotMet, grabbed: true);
+
+        // Act
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        await _notificationPublisher.Received(1).NotifySeekerCycleCompleted(
+            "Radarr Main", Arg.Any<TimeSpan>(), 120, 14, 2);
+    }
+
+    [Fact]
+    public async Task PublishSeekerCycleCompleted_ForDryRunCycle_SavesDryRunEvent()
+    {
+        // Arrange
+        SeekerCycle cycle = CreateCompletedCycle(isDryRun: true);
+
+        // Act
+        await _publisher.PublishSeekerCycleCompleted(cycle, "Radarr Main");
+
+        // Assert
+        AppEvent? savedEvent = await _context.Events.SingleOrDefaultAsync(e => e.EventType == EventType.SeekerCycleCompleted);
+        savedEvent.ShouldNotBeNull();
+        savedEvent.IsDryRun.ShouldBeTrue();
     }
 
     #endregion

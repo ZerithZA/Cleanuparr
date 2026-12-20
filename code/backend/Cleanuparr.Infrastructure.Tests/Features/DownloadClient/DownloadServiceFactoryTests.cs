@@ -1,25 +1,19 @@
 using Cleanuparr.Domain.Enums;
-using Cleanuparr.Infrastructure.Events;
-using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.DownloadClient.Amule;
 using Cleanuparr.Infrastructure.Features.DownloadClient.Deluge;
 using Cleanuparr.Infrastructure.Features.DownloadClient.QBittorrent;
 using Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
 using Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
 using Cleanuparr.Infrastructure.Features.DownloadClient.Transmission;
 using Cleanuparr.Infrastructure.Features.DownloadClient.UTorrent;
-using Cleanuparr.Infrastructure.Features.Files;
-using Cleanuparr.Infrastructure.Features.ItemStriker;
-using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Infrastructure.Features.Notifications;
 using Cleanuparr.Infrastructure.Http;
-using Cleanuparr.Infrastructure.Hubs;
 using Cleanuparr.Infrastructure.Interceptors;
-using Cleanuparr.Infrastructure.Services.Interfaces;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Providers;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -54,49 +48,19 @@ public class DownloadServiceFactoryTests : IDisposable
         services.AddSingleton(Substitute.For<ILogger<TransmissionService>>());
         services.AddSingleton(Substitute.For<ILogger<UTorrentService>>());
         services.AddSingleton(Substitute.For<ILogger<SabnzbdService>>());
+        services.AddSingleton(Substitute.For<ILogger<AmuleService>>());
 
-        services.AddSingleton(Substitute.For<IFilenameEvaluator>());
-        services.AddSingleton(Substitute.For<IStriker>());
         services.AddSingleton(Substitute.For<IDryRunInterceptor>());
-        services.AddSingleton(Substitute.For<IHardLinkFileService>());
 
         // IDynamicHttpClientProvider must return a real HttpClient for download services
         var httpClientProvider = Substitute.For<IDynamicHttpClientProvider>();
         httpClientProvider.CreateClient(Arg.Any<DownloadClientConfig>()).Returns(new HttpClient());
         services.AddSingleton(httpClientProvider);
 
-        services.AddSingleton(Substitute.For<IQueueRuleEvaluator>());
-        services.AddSingleton(Substitute.For<IQueueRuleManager>());
-        services.AddSingleton(Substitute.For<ISeedingRuleEvaluator>());
-
         // UTorrentService needs ILoggerFactory
         services.AddLogging();
 
-        // EventPublisher requires specific constructor arguments
-        var eventsContextOptions = new DbContextOptionsBuilder<EventsContext>()
-            .UseInMemoryDatabase(databaseName: Guid.NewGuid().ToString())
-            .Options;
-        var eventsContext = new EventsContext(eventsContextOptions);
-        var hubContext = Substitute.For<IHubContext<AppHub>>();
-        var clients = Substitute.For<IHubClients>();
-        clients.All.Returns(Substitute.For<IClientProxy>());
-        hubContext.Clients.Returns(clients);
-
-        services.AddSingleton<IEventPublisher>(new EventPublisher(
-            eventsContext,
-            hubContext,
-            Substitute.For<ILogger<EventPublisher>>(),
-            Substitute.For<INotificationPublisher>(),
-            Substitute.For<IDryRunInterceptor>(),
-            new SqliteDatabaseProvider()));
-
-        // BlocklistProvider requires specific constructor arguments
-        var scopeFactory = Substitute.For<IServiceScopeFactory>();
-
-        services.AddSingleton<IBlocklistProvider>(new BlocklistProvider(
-            Substitute.For<ILogger<BlocklistProvider>>(),
-            scopeFactory,
-            _memoryCache));
+        services.AddSingleton(TimeProvider.System);
 
         _serviceProvider = services.BuildServiceProvider();
         _factory = new DownloadServiceFactory(_logger, _serviceProvider);
@@ -180,10 +144,10 @@ public class DownloadServiceFactoryTests : IDisposable
     }
 
     [Fact]
-    public void GetDownloadService_SABnzbd_ReturnsSabnzbdService()
+    public void GetDownloadService_Sabnzbd_ReturnsSabnzbdService()
     {
         // Arrange
-        var config = CreateClientConfig(DownloadClientTypeName.SABnzbd, DownloadClientType.Usenet);
+        var config = CreateClientConfig(DownloadClientTypeName.Sabnzbd);
 
         // Act
         var service = _factory.GetDownloadService(config);
@@ -194,6 +158,20 @@ public class DownloadServiceFactoryTests : IDisposable
     }
 
     [Fact]
+    public void GetDownloadService_Amule_ReturnsAmuleService()
+    {
+        // Arrange
+        DownloadClientConfig config = CreateClientConfig(DownloadClientTypeName.Amule);
+
+        // Act
+        IDownloadService service = _factory.GetDownloadService(config);
+
+        // Assert
+        service.ShouldNotBeNull();
+        service.ShouldBeOfType<AmuleService>();
+    }
+
+    [Fact]
     public void GetDownloadService_UnsupportedType_ThrowsNotSupportedException()
     {
         // Arrange
@@ -201,7 +179,7 @@ public class DownloadServiceFactoryTests : IDisposable
         {
             Id = Guid.NewGuid(),
             Name = "Unsupported Client",
-            TypeName = (DownloadClientTypeName)999, // Invalid type
+            TypeName = DownloadClientTypeName.Unknown,
             Type = DownloadClientType.Torrent,
             Host = new Uri("http://test.example.com"),
             Enabled = true
@@ -264,13 +242,13 @@ public class DownloadServiceFactoryTests : IDisposable
     [InlineData(DownloadClientTypeName.Transmission, typeof(TransmissionService))]
     [InlineData(DownloadClientTypeName.uTorrent, typeof(UTorrentService))]
     [InlineData(DownloadClientTypeName.rTorrent, typeof(RTorrentService))]
-    [InlineData(DownloadClientTypeName.SABnzbd, typeof(SabnzbdService))]
+    [InlineData(DownloadClientTypeName.Sabnzbd, typeof(SabnzbdService))]
+    [InlineData(DownloadClientTypeName.Amule, typeof(AmuleService))]
     public void GetDownloadService_AllSupportedTypes_ReturnCorrectServiceType(
         DownloadClientTypeName typeName, Type expectedServiceType)
     {
         // Arrange
-        var clientType = typeName == DownloadClientTypeName.SABnzbd ? DownloadClientType.Usenet : DownloadClientType.Torrent;
-        var config = CreateClientConfig(typeName, clientType);
+        var config = CreateClientConfig(typeName);
 
         // Act
         var service = _factory.GetDownloadService(config);
@@ -298,14 +276,14 @@ public class DownloadServiceFactoryTests : IDisposable
 
     #region Helper Methods
 
-    private static DownloadClientConfig CreateClientConfig(DownloadClientTypeName typeName, DownloadClientType clientType = DownloadClientType.Torrent)
+    private static DownloadClientConfig CreateClientConfig(DownloadClientTypeName typeName)
     {
         return new DownloadClientConfig
         {
             Id = Guid.NewGuid(),
             Name = $"Test {typeName} Client",
             TypeName = typeName,
-            Type = clientType,
+            Type = DownloadClientType.Torrent,
             Host = new Uri("http://test.example.com"),
             Enabled = true
         };

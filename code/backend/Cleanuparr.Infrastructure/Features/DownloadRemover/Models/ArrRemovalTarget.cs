@@ -1,4 +1,3 @@
-using System.Text.Json.Serialization;
 using Cleanuparr.Domain.Entities.Arr;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 
@@ -11,6 +10,11 @@ public sealed record ArrRemovalTarget : RemovalTarget
     public required SearchItem SearchItem { get; init; }
 
     /// <summary>
+    /// Further searches queued next to <see cref="SearchItem"/>, one per extra event a Sportarr pack covers.
+    /// </summary>
+    public IReadOnlyList<SearchItem> AdditionalSearchItems { get; init; } = [];
+
+    /// <summary>
     /// The *arr removes the download from the client on our behalf.
     /// Mutually exclusive with <see cref="ChangeCategory"/>.
     /// </summary>
@@ -21,9 +25,7 @@ public sealed record ArrRemovalTarget : RemovalTarget
     /// </summary>
     public bool ChangeCategory { get; init; }
 
-    [JsonIgnore]
     public override string DownloadId => Record.DownloadId;
 
-    [JsonIgnore]
     public override string Title => Record.Title;
 }

@@ -2,6 +2,7 @@
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Context;
+using System.Threading.Channels;
 using Cleanuparr.Infrastructure.Features.Notifications.Models;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
@@ -13,19 +14,16 @@ public class NotificationPublisher : INotificationPublisher
 {
     private readonly ILogger<NotificationPublisher> _logger;
     private readonly IDryRunInterceptor _dryRunInterceptor;
-    private readonly INotificationConfigurationService _configurationService;
-    private readonly INotificationProviderFactory _providerFactory;
+    private readonly ChannelWriter<NotificationMessage> _notificationQueue;
 
     public NotificationPublisher(
         ILogger<NotificationPublisher> logger,
         IDryRunInterceptor dryRunInterceptor,
-        INotificationConfigurationService configurationService,
-        INotificationProviderFactory providerFactory)
+        ChannelWriter<NotificationMessage> notificationQueue)
     {
         _logger = logger;
         _dryRunInterceptor = dryRunInterceptor;
-        _configurationService = configurationService;
-        _providerFactory = providerFactory;
+        _notificationQueue = notificationQueue;
     }
 
     public virtual async Task NotifyStrike(StrikeType strikeType, int strikeCount)
@@ -63,6 +61,19 @@ public class NotificationPublisher : INotificationPublisher
         }
     }
 
+    public virtual async Task NotifyForceImported()
+    {
+        try
+        {
+            NotificationContext context = BuildForceImportedContext();
+            await SendNotificationAsync(NotificationEventType.ForceImported, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to notify force imported");
+        }
+    }
+
     public virtual async Task NotifyDownloadCleaned(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
     {
         try
@@ -73,6 +84,19 @@ public class NotificationPublisher : INotificationPublisher
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to notify download cleaned");
+        }
+    }
+
+    public virtual async Task NotifyDownloadStopped(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
+    {
+        try
+        {
+            NotificationContext context = BuildDownloadStoppedContext(ratio, seedingTime, categoryName, reason);
+            await SendNotificationAsync(NotificationEventType.DownloadStopped, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to notify download stopped");
         }
     }
 
@@ -115,6 +139,45 @@ public class NotificationPublisher : INotificationPublisher
         }
     }
 
+    public virtual async Task NotifySeekerCycleCompleted(string instanceName, TimeSpan duration, int searchedUnits, int grabbedUnits, int upgradesGrabbed)
+    {
+        try
+        {
+            NotificationContext context = BuildSeekerCycleCompletedContext(instanceName, duration, searchedUnits, grabbedUnits, upgradesGrabbed);
+            await SendNotificationAsync(NotificationEventType.SeekerCycleCompleted, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to notify seeker cycle completed");
+        }
+    }
+
+    public virtual async Task NotifyOrphanedFileMoved(string sourcePath, string destinationPath)
+    {
+        try
+        {
+            NotificationContext context = BuildOrphanedFileMovedContext(sourcePath, destinationPath);
+            await SendNotificationAsync(NotificationEventType.OrphanedFileMoved, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to notify orphaned file moved");
+        }
+    }
+
+    public virtual async Task NotifyOrphanedFilePurged(string path, int purgeAfterHours)
+    {
+        try
+        {
+            NotificationContext context = BuildOrphanedFilePurgedContext(path, purgeAfterHours);
+            await SendNotificationAsync(NotificationEventType.OrphanedFilePurged, context);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to notify orphaned file purged");
+        }
+    }
+
     private async Task SendNotificationAsync(NotificationEventType eventType, NotificationContext context)
     {
         await _dryRunInterceptor.InterceptAsync(() => SendNotificationInternalAsync((eventType, context)));
@@ -123,40 +186,31 @@ public class NotificationPublisher : INotificationPublisher
     private async Task SendNotificationInternalAsync((NotificationEventType eventType, NotificationContext context) parameters)
     {
         var (eventType, context) = parameters;
-        var providers = await _configurationService.GetProvidersForEventAsync(eventType);
+        await _notificationQueue.WriteAsync(new NotificationMessage(eventType, context));
+    }
 
-        if (!providers.Any())
-        {
-            _logger.LogDebug("No providers configured for event type {eventType}", eventType);
-            return;
-        }
+    /// <summary>
+    /// The queue item every arr notification names, pictures and links.
+    /// </summary>
+    private (InstanceType InstanceType, Uri InstanceUrl, Uri? ImageUrl, string ItemTitle, string ItemHash) ReadQueueItemContext()
+    {
+        QueueRecord? record = ContextProvider.Get(nameof(QueueRecord)) as QueueRecord;
+        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
+        float instanceVersion = (float)ContextProvider.Get<object>(ContextProvider.Keys.Version);
+        Uri instanceUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.ArrInstanceUrl);
 
-        var tasks = providers.Select(async providerConfig =>
-        {
-            try
-            {
-                var provider = _providerFactory.CreateProvider(providerConfig);
-                await provider.SendNotificationAsync(context);
-                _logger.LogDebug("Notification sent successfully via {providerName}", provider.Name);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Failed to send notification via provider {providerName}", providerConfig.Name);
-            }
-        });
-
-        await Task.WhenAll(tasks);
+        return (
+            instanceType,
+            instanceUrl,
+            GetImageFromContext(record, instanceType, instanceVersion),
+            ResolveItemTitle(record),
+            ResolveItemHash(record)
+        );
     }
 
     private NotificationContext BuildStrikeNotificationContext(StrikeType strikeType, int strikeCount, NotificationEventType eventType)
     {
-        QueueRecord? record = ContextProvider.Get(nameof(QueueRecord)) as QueueRecord;
-        var instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        var instanceVersion = (float)ContextProvider.Get<object>(ContextProvider.Keys.Version);
-        var instanceUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.ArrInstanceUrl);
-        var imageUrl = GetImageFromContext(record, instanceType, instanceVersion);
-        string itemTitle = ResolveItemTitle(record);
-        string itemHash = ResolveItemHash(record);
+        (InstanceType instanceType, Uri instanceUrl, Uri? imageUrl, string itemTitle, string itemHash) = ReadQueueItemContext();
 
         NotificationContext context = new()
         {
@@ -186,13 +240,7 @@ public class NotificationPublisher : INotificationPublisher
 
     private NotificationContext BuildQueueItemDeletedContext(bool removeFromClient, DeleteReason reason)
     {
-        QueueRecord? record = ContextProvider.Get(nameof(QueueRecord)) as QueueRecord;
-        var instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        var instanceVersion = (float)ContextProvider.Get<object>(ContextProvider.Keys.Version);
-        var instanceUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.ArrInstanceUrl);
-        var imageUrl = GetImageFromContext(record, instanceType, instanceVersion);
-        string itemTitle = ResolveItemTitle(record);
-        string itemHash = ResolveItemHash(record);
+        (InstanceType instanceType, Uri instanceUrl, Uri? imageUrl, string itemTitle, string itemHash) = ReadQueueItemContext();
 
         return new NotificationContext
         {
@@ -212,6 +260,26 @@ public class NotificationPublisher : INotificationPublisher
         };
     }
 
+    private NotificationContext BuildForceImportedContext()
+    {
+        (InstanceType instanceType, Uri instanceUrl, Uri? imageUrl, string itemTitle, string itemHash) = ReadQueueItemContext();
+
+        return new NotificationContext
+        {
+            EventType = NotificationEventType.ForceImported,
+            Title = "Imported a download the arr had blocked",
+            Description = itemTitle,
+            Severity = EventSeverity.Important,
+            Image = imageUrl,
+            Data = new Dictionary<string, string>
+            {
+                ["Hash"] = itemHash,
+                ["Instance type"] = instanceType.ToString(),
+                ["Url"] = instanceUrl.ToString(),
+            }
+        };
+    }
+
     private static NotificationContext BuildDownloadCleanedContext(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
     {
         var downloadName = ContextProvider.Get<string>(ContextProvider.Keys.ItemName);
@@ -223,6 +291,29 @@ public class NotificationPublisher : INotificationPublisher
             EventType = NotificationEventType.DownloadCleaned,
             Title = $"Cleaned item from download client with reason: {reason}",
             Description = downloadName,
+            Severity = EventSeverity.Important,
+            Data = new Dictionary<string, string>
+            {
+                ["Url"] = clientUrl.ToString(),
+                ["Hash"] = hash.ToLowerInvariant(),
+                ["Category"] = categoryName.ToLowerInvariant(),
+                ["Ratio"] = ratio.ToString(CultureInfo.InvariantCulture),
+                ["Seeding hours"] = Math.Round(seedingTime.TotalHours, 0).ToString(CultureInfo.InvariantCulture)
+            }
+        };
+    }
+
+    private static NotificationContext BuildDownloadStoppedContext(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
+    {
+        string downloadName = ContextProvider.Get<string>(ContextProvider.Keys.ItemName);
+        string hash = ContextProvider.Get<string>(ContextProvider.Keys.Hash);
+        Uri clientUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.DownloadClientUrl);
+
+        return new NotificationContext
+        {
+            EventType = NotificationEventType.DownloadStopped,
+            Title = $"Stopped item in download client with reason: {reason}",
+            Description = $"{downloadName} is no longer seeding. It stays in the download client and its files stay on disk.",
             Severity = EventSeverity.Important,
             Data = new Dictionary<string, string>
             {
@@ -306,6 +397,78 @@ public class NotificationPublisher : INotificationPublisher
         };
     }
 
+    private static NotificationContext BuildSeekerCycleCompletedContext(string instanceName, TimeSpan duration, int searchedUnits, int grabbedUnits, int upgradesGrabbed)
+    {
+        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
+        Uri instanceUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.ArrInstanceUrl);
+
+        return new NotificationContext
+        {
+            EventType = NotificationEventType.SeekerCycleCompleted,
+            Title = "Seeker cycle completed",
+            Description = $"Searched every eligible item on {instanceName} once",
+            Severity = EventSeverity.Information,
+            Data = new Dictionary<string, string>
+            {
+                ["Instance"] = instanceName,
+                ["Instance type"] = instanceType.ToString(),
+                ["Url"] = instanceUrl.ToString(),
+                ["Duration"] = FormatDuration(duration),
+                ["Searched"] = searchedUnits.ToString(CultureInfo.InvariantCulture),
+                ["Grabbed"] = grabbedUnits.ToString(CultureInfo.InvariantCulture),
+                ["Upgrades grabbed"] = upgradesGrabbed.ToString(CultureInfo.InvariantCulture),
+            }
+        };
+    }
+
+    private static NotificationContext BuildOrphanedFileMovedContext(string sourcePath, string destinationPath)
+    {
+        Uri clientUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.DownloadClientUrl);
+
+        return new NotificationContext
+        {
+            EventType = NotificationEventType.OrphanedFileMoved,
+            Title = "Moved orphaned entry",
+            Description = Path.GetFileName(sourcePath),
+            Severity = EventSeverity.Important,
+            Data = new Dictionary<string, string>
+            {
+                ["Source"] = sourcePath,
+                ["Destination"] = destinationPath,
+                ["Url"] = clientUrl.ToString(),
+            }
+        };
+    }
+
+    private static NotificationContext BuildOrphanedFilePurgedContext(string path, int purgeAfterHours)
+    {
+        Uri clientUrl = ContextProvider.Get<Uri>(ContextProvider.Keys.DownloadClientUrl);
+
+        return new NotificationContext
+        {
+            EventType = NotificationEventType.OrphanedFilePurged,
+            Title = "Purged orphaned entry",
+            Description = Path.GetFileName(path),
+            Severity = EventSeverity.Important,
+            Data = new Dictionary<string, string>
+            {
+                ["Path"] = path,
+                ["Purge after hours"] = purgeAfterHours.ToString(CultureInfo.InvariantCulture),
+                ["Url"] = clientUrl.ToString(),
+            }
+        };
+    }
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration.TotalDays >= 1)
+        {
+            return $"{(int)duration.TotalDays}d {duration.Hours}h";
+        }
+
+        return $"{duration.Hours}h {duration.Minutes}m";
+    }
+
     private static NotificationEventType MapStrikeTypeToEventType(StrikeType strikeType)
     {
         return strikeType switch
@@ -315,6 +478,7 @@ public class NotificationPublisher : INotificationPublisher
             StrikeType.FailedImport => NotificationEventType.FailedImportStrike,
             StrikeType.SlowSpeed => NotificationEventType.SlowSpeedStrike,
             StrikeType.SlowTime => NotificationEventType.SlowTimeStrike,
+            StrikeType.Errored => NotificationEventType.ErroredStrike,
             _ => throw new ArgumentOutOfRangeException(nameof(strikeType), strikeType, null)
         };
     }
@@ -339,7 +503,7 @@ public class NotificationPublisher : INotificationPublisher
             InstanceType.Sonarr => record.Series?.Images?.FirstOrDefault(x => x.CoverType == "poster")?.RemoteUrl,
             InstanceType.Radarr => record.Movie?.Images?.FirstOrDefault(x => x.CoverType == "poster")?.RemoteUrl,
             InstanceType.Lidarr => record.Album?.Images?.FirstOrDefault(x => x.CoverType == "cover")?.Url,
-            InstanceType.Readarr => record.Book?.Images?.FirstOrDefault(x => x.CoverType == "cover")?.Url,
+            InstanceType.Readarr or InstanceType.Chaptarr => record.Book?.Images?.FirstOrDefault(x => x.CoverType == "cover")?.Url,
             InstanceType.Whisparr when version is 2 => record.Series?.Images?.FirstOrDefault(x => x.CoverType == "poster")?.RemoteUrl,
             InstanceType.Whisparr when version is 3 => record.Movie?.Images?.FirstOrDefault(x => x.CoverType == "poster")?.RemoteUrl ?? record.Movie?.Images?.FirstOrDefault(x => x.CoverType == "screenshot")?.RemoteUrl,
             InstanceType.Sportarr => record.Series?.Images?.FirstOrDefault(x => x.CoverType == "poster")?.RemoteUrl,

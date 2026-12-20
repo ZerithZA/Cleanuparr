@@ -2,6 +2,7 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Xml.Linq;
 using Cleanuparr.Domain.Entities.RTorrent.Response;
+using Cleanuparr.Domain.Enums;
 using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Persistence.Models.Configuration;
 
@@ -30,7 +31,9 @@ public sealed class RTorrentClient
         "d.timestamp.finished=",
         "d.custom1=",
         "d.base_path=",
-        "d.directory="
+        "d.directory=",
+        "d.is_active=",
+        "d.is_multi_file="
     ];
 
     // Fields to request when fetching file data via f.multicall
@@ -118,6 +121,15 @@ public sealed class RTorrentClient
     public async Task DeleteTorrentAsync(string hash)
     {
         await CallAsync("d.erase", hash);
+    }
+
+    /// <summary>
+    /// Stops a torrent in rTorrent
+    /// </summary>
+    /// <param name="hash">Torrent hash</param>
+    public async Task StopTorrentAsync(string hash)
+    {
+        await CallAsync("d.stop", hash);
     }
 
     /// <summary>
@@ -209,7 +221,8 @@ public sealed class RTorrentClient
 
         var request = new HttpRequestMessage(HttpMethod.Post, _config.Url) { Content = content };
 
-        if (!string.IsNullOrEmpty(_config.Username))
+        // In Digest mode the handler's CredentialCache answers instead.
+        if (_config.HttpAuthType == HttpAuthType.Basic && !string.IsNullOrEmpty(_config.Username))
         {
             var credentials = Convert.ToBase64String(
                 Encoding.UTF8.GetBytes($"{_config.Username}:{_config.Password ?? ""}"));
@@ -308,19 +321,27 @@ public sealed class RTorrentClient
         var array = value.Element("array");
         var data = array?.Element("data");
 
-        if (data == null) return result;
+        if (data == null)
+        {
+            throw new RTorrentClientException("Invalid XML-RPC response: expected an array of torrents");
+        }
 
         foreach (var itemValue in data.Elements("value"))
         {
             var innerArray = itemValue.Element("array")?.Element("data");
-            if (innerArray == null) continue;
+            if (innerArray == null)
+            {
+                throw new RTorrentClientException("Invalid XML-RPC response: torrent row is not an array");
+            }
 
             var values = innerArray.Elements("value").Select(ParseSingleValue).ToArray();
             var torrent = CreateTorrentFromValues(values);
-            if (torrent != null)
+            if (torrent == null)
             {
-                result.Add(torrent);
+                throw new RTorrentClientException($"Invalid XML-RPC response: torrent row has {values.Length} of {TorrentFields.Length} fields");
             }
+
+            result.Add(torrent);
         }
 
         return result;
@@ -328,7 +349,10 @@ public sealed class RTorrentClient
 
     private static RTorrentTorrent? CreateTorrentFromValues(object?[] values)
     {
-        if (values.Length < 13) return null;
+        if (values.Length < TorrentFields.Length)
+        {
+            return null;
+        }
 
         return new RTorrentTorrent
         {
@@ -344,7 +368,9 @@ public sealed class RTorrentClient
             TimestampFinished = Convert.ToInt64(values[9] ?? 0),
             Label = values[10]?.ToString(),
             BasePath = values[11]?.ToString(),
-            Directory = values[12]?.ToString()
+            Directory = values[12]?.ToString(),
+            IsActive = Convert.ToInt32(values[13] ?? 0),
+            IsMultiFile = Convert.ToInt32(values[14] ?? 0)
         };
     }
 

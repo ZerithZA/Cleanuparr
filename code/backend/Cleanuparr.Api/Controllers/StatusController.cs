@@ -21,7 +21,7 @@ public class StatusController : ControllerBase
     private readonly IInstanceHealthChecker _healthChecker;
 
     // Every member is seeded in arr_configs, so a new one must not be forgotten here.
-    private static readonly IReadOnlyList<InstanceType> ArrTypes = Enum.GetValues<InstanceType>();
+    private static readonly IReadOnlyList<InstanceType> ArrTypes = EnumSentinel.SelectableValues<InstanceType>();
 
     public StatusController(
         ILogger<StatusController> logger,
@@ -57,7 +57,7 @@ public class StatusController : ControllerBase
             {
                 Version = GetType().Assembly.GetName().Version?.ToString() ?? "Unknown",
                 StartTime = process.StartTime,
-                UpTime = DateTimeOffset.UtcNow - process.StartTime.ToUniversalTime(),
+                UpTime = DateTime.UtcNow - process.StartTime.ToUniversalTime(),
                 MemoryUsageMB = Math.Round(process.WorkingSet64 / 1024.0 / 1024.0, 2),
                 ProcessorTime = process.TotalProcessorTime,
             },

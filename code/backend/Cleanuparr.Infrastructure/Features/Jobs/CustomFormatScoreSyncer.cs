@@ -1,20 +1,20 @@
 using Cleanuparr.Domain.Entities.Arr;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
+using Cleanuparr.Infrastructure.Features.Seeker;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.Seeker;
 using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Persistence.Providers;
-using Cleanuparr.Infrastructure.Hubs;
-using Microsoft.AspNetCore.SignalR;
+using Cleanuparr.Infrastructure.Realtime;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.Jobs;
 
 /// <summary>
-/// Periodically syncs custom format scores from Radarr/Sonarr instances.
+/// Periodically syncs custom format scores from Sonarr, Radarr, Lidarr and Whisparr v3 instances.
 /// Tracks score changes over time for dashboard display and Seeker filtering.
 /// </summary>
 public sealed class CustomFormatScoreSyncer : IHandler
@@ -24,15 +24,16 @@ public sealed class CustomFormatScoreSyncer : IHandler
     private const int FetchConcurrency = 5;
     private static readonly TimeSpan HistoryRetention = TimeSpan.FromDays(120);
 
-    private sealed record SeriesFetch(SearchableSeries Series, List<SearchableEpisode> Episodes, List<ArrEpisodeFile> EpisodeFiles, bool Failed);
-
     private readonly ILogger<CustomFormatScoreSyncer> _logger;
     private readonly DataContext _dataContext;
     private readonly EventsContext _eventsContext;
     private readonly IRadarrClient _radarrClient;
     private readonly ISonarrClient _sonarrClient;
+    private readonly ILidarrClient _lidarrClient;
+    private readonly IWhisparrV2Client _whisparrV2Client;
+    private readonly IWhisparrV3Client _whisparrV3Client;
     private readonly TimeProvider _timeProvider;
-    private readonly IHubContext<AppHub> _hubContext;
+    private readonly IStatusNotifier _statusNotifier;
     private readonly IDatabaseProvider _databaseProvider;
 
     public CustomFormatScoreSyncer(
@@ -41,8 +42,11 @@ public sealed class CustomFormatScoreSyncer : IHandler
         EventsContext eventsContext,
         IRadarrClient radarrClient,
         ISonarrClient sonarrClient,
+        ILidarrClient lidarrClient,
+        IWhisparrV2Client whisparrV2Client,
+        IWhisparrV3Client whisparrV3Client,
         TimeProvider timeProvider,
-        IHubContext<AppHub> hubContext,
+        IStatusNotifier statusNotifier,
         IDatabaseProvider databaseProvider)
     {
         _logger = logger;
@@ -50,8 +54,11 @@ public sealed class CustomFormatScoreSyncer : IHandler
         _eventsContext = eventsContext;
         _radarrClient = radarrClient;
         _sonarrClient = sonarrClient;
+        _lidarrClient = lidarrClient;
+        _whisparrV2Client = whisparrV2Client;
+        _whisparrV3Client = whisparrV3Client;
         _timeProvider = timeProvider;
-        _hubContext = hubContext;
+        _statusNotifier = statusNotifier;
         _databaseProvider = databaseProvider;
     }
 
@@ -82,7 +89,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
             .ToListAsync(cancellationToken: cancellationToken);
 
         instanceConfigs = instanceConfigs
-            .Where(s => s.ArrInstance.ArrConfig.Type is InstanceType.Sonarr or InstanceType.Radarr)
+            .Where(s => SeekerApps.IsSupported(s.ArrInstance) && SeekerApps.ReadsCustomFormatScores(s.ArrInstance))
             .ToList();
 
         _logger.LogDebug("CF score sync found {Count} enabled instance(s): {Instances}",
@@ -110,7 +117,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
         await CleanupOldHistoryAsync();
 
-        await _hubContext.Clients.All.SendAsync("CfScoresUpdated", cancellationToken: cancellationToken);
+        await _statusNotifier.NotifyCustomFormatScoresUpdatedAsync(cancellationToken);
     }
 
     private async Task SyncInstanceAsync(ArrInstance arrInstance, CancellationToken cancellationToken)
@@ -120,30 +127,37 @@ public sealed class CustomFormatScoreSyncer : IHandler
         _logger.LogDebug("Syncing CF scores for {InstanceType} instance: {InstanceName}",
             instanceType, arrInstance.Name);
 
-        if (instanceType == InstanceType.Radarr)
+        if (SeekerApps.SearchesMovies(arrInstance))
         {
-            await SyncRadarrAsync(arrInstance, cancellationToken);
+            IRadarrClient movieClient = instanceType is InstanceType.Whisparr ? _whisparrV3Client : _radarrClient;
+            await SyncMoviesAsync(arrInstance, movieClient, cancellationToken);
+        }
+        else if (instanceType is InstanceType.Lidarr)
+        {
+            await SyncLidarrAsync(arrInstance, cancellationToken);
         }
         else
         {
-            await SyncSonarrAsync(arrInstance, cancellationToken);
+            ISonarrClient seriesClient = instanceType is InstanceType.Whisparr ? _whisparrV2Client : _sonarrClient;
+            await SyncSonarrAsync(arrInstance, seriesClient, cancellationToken);
         }
     }
 
-    private async Task SyncRadarrAsync(ArrInstance arrInstance, CancellationToken cancellationToken)
+    private async Task SyncMoviesAsync(ArrInstance arrInstance, IRadarrClient movieClient, CancellationToken cancellationToken)
     {
         await ConfigureSqliteCacheSizeAsync(cancellationToken);
 
-        List<ArrQualityProfile> profiles = await _radarrClient.GetQualityProfilesAsync(arrInstance);
+        InstanceType instanceType = arrInstance.ArrConfig.Type;
+        List<ArrQualityProfile> profiles = await movieClient.GetQualityProfilesAsync(arrInstance);
         Dictionary<int, ArrQualityProfile> profileMap = profiles.ToDictionary(p => p.Id);
 
-        _logger.LogTrace("[Radarr] {InstanceName}: fetched {ProfileCount} quality profile(s)",
-            arrInstance.Name, profiles.Count);
+        _logger.LogTrace("[{InstanceType}] {InstanceName}: fetched {ProfileCount} quality profile(s)",
+            instanceType, arrInstance.Name, profiles.Count);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
         List<(SearchableMovie Movie, long FileId)> withFilesBuffer = new(ChunkSize);
-        List<long> withoutFilesBuffer = new(ChunkSize);
+        List<(long Id, bool Monitored)> withoutFilesBuffer = new(ChunkSize);
 
         int totalMovies = 0;
         int totalWithFiles = 0;
@@ -151,7 +165,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
         int totalSkipped = 0;
         int flushedChunks = 0;
 
-        await foreach (SearchableMovie movie in _radarrClient.StreamAllMoviesAsync(arrInstance, cancellationToken))
+        await foreach (SearchableMovie movie in movieClient.StreamAllMoviesAsync(arrInstance, cancellationToken))
         {
             totalMovies++;
 
@@ -162,7 +176,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
                 if (withFilesBuffer.Count >= ChunkSize)
                 {
-                    (int synced, int skipped) = await FlushRadarrWithFilesChunkAsync(arrInstance, profileMap, withFilesBuffer, now);
+                    (int synced, int skipped) = await FlushMovieWithFilesChunkAsync(arrInstance, movieClient, profileMap, withFilesBuffer, now);
                     totalSynced += synced;
                     totalSkipped += skipped;
                     withFilesBuffer.Clear();
@@ -172,11 +186,11 @@ public sealed class CustomFormatScoreSyncer : IHandler
             }
             else
             {
-                withoutFilesBuffer.Add(movie.Id);
+                withoutFilesBuffer.Add((movie.Id, movie.Monitored));
 
                 if (withoutFilesBuffer.Count >= ChunkSize)
                 {
-                    await FlushRadarrTouchChunkAsync(arrInstance, withoutFilesBuffer, now);
+                    await FlushMovieTouchChunkAsync(arrInstance, withoutFilesBuffer, now);
                     withoutFilesBuffer.Clear();
                     flushedChunks++;
                     await CheckpointWalIfDueAsync(flushedChunks, cancellationToken);
@@ -186,7 +200,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
         if (withFilesBuffer.Count > 0)
         {
-            (int synced, int skipped) = await FlushRadarrWithFilesChunkAsync(arrInstance, profileMap, withFilesBuffer, now);
+            (int synced, int skipped) = await FlushMovieWithFilesChunkAsync(arrInstance, movieClient, profileMap, withFilesBuffer, now);
             totalSynced += synced;
             totalSkipped += skipped;
             withFilesBuffer.Clear();
@@ -195,51 +209,60 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
         if (withoutFilesBuffer.Count > 0)
         {
-            await FlushRadarrTouchChunkAsync(arrInstance, withoutFilesBuffer, now);
+            await FlushMovieTouchChunkAsync(arrInstance, withoutFilesBuffer, now);
             withoutFilesBuffer.Clear();
             flushedChunks++;
         }
 
-        _logger.LogTrace("[Radarr] {InstanceName}: found {TotalMovies} total movies, {WithFiles} with files",
-            arrInstance.Name, totalMovies, totalWithFiles);
+        _logger.LogTrace("[{InstanceType}] {InstanceName}: found {TotalMovies} total movies, {WithFiles} with files",
+            instanceType, arrInstance.Name, totalMovies, totalWithFiles);
 
-        await CleanupStaleEntriesAsync(arrInstance.Id, InstanceType.Radarr, now);
+        await CleanupStaleEntriesAsync(arrInstance.Id, instanceType, now);
 
         await CheckpointWalAsync(cancellationToken);
 
-        _logger.LogInformation("[Radarr] Synced CF scores for {Count} movies on {InstanceName} ({Skipped} skipped)",
-            totalSynced, arrInstance.Name, totalSkipped);
+        _logger.LogInformation("[{InstanceType}] Synced CF scores for {Count} movies on {InstanceName} ({Skipped} skipped)",
+            instanceType, totalSynced, arrInstance.Name, totalSkipped);
     }
 
-    private async Task FlushRadarrTouchChunkAsync(ArrInstance arrInstance, List<long> movieIds, DateTimeOffset now)
+    private async Task FlushMovieTouchChunkAsync(ArrInstance arrInstance, List<(long Id, bool Monitored)> movies, DateTimeOffset now)
     {
-        List<long> chunkList = movieIds.ToList();
-        await _eventsContext.CustomFormatScoreEntries
-            .Where(e => e.ArrInstanceId == arrInstance.Id
-                && e.ItemType == InstanceType.Radarr
-                && chunkList.Contains(e.ExternalItemId))
-            .ExecuteUpdateAsync(s => s.SetProperty(e => e.LastSyncedAt, now));
+        InstanceType instanceType = arrInstance.ArrConfig.Type;
+        foreach (IGrouping<bool, (long Id, bool Monitored)> group in movies.GroupBy(x => x.Monitored))
+        {
+            bool isMonitored = group.Key;
+            List<long> chunkList = group.Select(x => x.Id).ToList();
+            await _eventsContext.CustomFormatScoreEntries
+                .Where(e => e.ArrInstanceId == arrInstance.Id
+                    && e.ItemType == instanceType
+                    && chunkList.Contains(e.ExternalItemId))
+                .ExecuteUpdateAsync(s => s
+                    .SetProperty(e => e.LastSyncedAt, now)
+                    .SetProperty(e => e.IsMonitored, isMonitored));
+        }
     }
 
-    private async Task<(int Synced, int Skipped)> FlushRadarrWithFilesChunkAsync(
+    private async Task<(int Synced, int Skipped)> FlushMovieWithFilesChunkAsync(
         ArrInstance arrInstance,
+        IRadarrClient movieClient,
         Dictionary<int, ArrQualityProfile> profileMap,
         List<(SearchableMovie Movie, long FileId)> chunk,
         DateTimeOffset now)
     {
+        InstanceType instanceType = arrInstance.ArrConfig.Type;
         int synced = 0;
         int skipped = 0;
 
         List<long> fileIds = chunk.Select(x => x.FileId).ToList();
-        Dictionary<long, int> scores = await _radarrClient.GetMovieFileScoresAsync(arrInstance, fileIds);
+        Dictionary<long, int> scores = await movieClient.GetMovieFileScoresAsync(arrInstance, fileIds);
 
-        _logger.LogTrace("[Radarr] {InstanceName}: chunk of {FileCount} file IDs returned {ScoreCount} score(s)",
-            arrInstance.Name, fileIds.Count, scores.Count);
+        _logger.LogTrace("[{InstanceType}] {InstanceName}: chunk of {FileCount} file IDs returned {ScoreCount} score(s)",
+            instanceType, arrInstance.Name, fileIds.Count, scores.Count);
 
         List<long> movieIds = chunk.Select(x => x.Movie.Id).ToList();
         Dictionary<long, CustomFormatScoreEntry> existingEntries = await _eventsContext.CustomFormatScoreEntries
             .Where(e => e.ArrInstanceId == arrInstance.Id
-                && e.ItemType == InstanceType.Radarr
+                && e.ItemType == instanceType
                 && movieIds.Contains(e.ExternalItemId))
             .ToDictionaryAsync(e => e.ExternalItemId);
 
@@ -256,9 +279,10 @@ public sealed class CustomFormatScoreSyncer : IHandler
                     if (existingEntries.TryGetValue(movie.Id, out CustomFormatScoreEntry? skippedEntry))
                     {
                         skippedEntry.LastSyncedAt = now;
+                        skippedEntry.IsMonitored = movie.Monitored;
                     }
-                    _logger.LogTrace("[Radarr] {InstanceName}: skipping movie '{Title}' (fileId={FileId}) — no score returned",
-                        arrInstance.Name, movie.Title, fileId);
+                    _logger.LogTrace("[{InstanceType}] {InstanceName}: skipping movie '{Title}' (fileId={FileId}), no score returned",
+                        instanceType, arrInstance.Name, movie.Title, fileId);
                     continue;
                 }
 
@@ -267,7 +291,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
                 string profileName = profile?.Name ?? "Unknown";
 
                 existingEntries.TryGetValue(movie.Id, out CustomFormatScoreEntry? existing);
-                UpsertCustomFormatScore(existing, arrInstance.Id, movie.Id, 0, InstanceType.Radarr, movie.Title, fileId, cfScore, cutoffScore, profileName, movie.Monitored, now);
+                UpsertCustomFormatScore(existing, arrInstance.Id, movie.Id, 0, instanceType, movie.Title, fileId, cfScore, cutoffScore, profileName, movie.Monitored, now, seasonNumber: null, airDateUtc: null, lastSearchTime: null);
 
                 synced++;
             }
@@ -284,15 +308,16 @@ public sealed class CustomFormatScoreSyncer : IHandler
         return (synced, skipped);
     }
 
-    private async Task SyncSonarrAsync(ArrInstance arrInstance, CancellationToken cancellationToken)
+    private async Task SyncSonarrAsync(ArrInstance arrInstance, ISonarrClient seriesClient, CancellationToken cancellationToken)
     {
         await ConfigureSqliteCacheSizeAsync(cancellationToken);
 
-        List<ArrQualityProfile> profiles = await _sonarrClient.GetQualityProfilesAsync(arrInstance);
+        InstanceType instanceType = arrInstance.ArrConfig.Type;
+        List<ArrQualityProfile> profiles = await seriesClient.GetQualityProfilesAsync(arrInstance);
         Dictionary<int, ArrQualityProfile> profileMap = profiles.ToDictionary(p => p.Id);
 
-        _logger.LogTrace("[Sonarr] {InstanceName}: fetched {ProfileCount} quality profile(s)",
-            arrInstance.Name, profiles.Count);
+        _logger.LogTrace("[{InstanceType}] {InstanceName}: fetched {ProfileCount} quality profile(s)",
+            instanceType, arrInstance.Name, profiles.Count);
 
         DateTimeOffset now = _timeProvider.GetUtcNow();
 
@@ -303,14 +328,14 @@ public sealed class CustomFormatScoreSyncer : IHandler
         int totalSkipped = 0;
         int flushedChunks = 0;
 
-        await foreach (SearchableSeries series in _sonarrClient.StreamAllSeriesAsync(arrInstance, cancellationToken))
+        await foreach (SearchableSeries series in seriesClient.StreamAllSeriesAsync(arrInstance, cancellationToken))
         {
             totalSeries++;
             buffer.Add(series);
 
             if (buffer.Count >= ChunkSize)
             {
-                (int synced, int skipped) = await FlushSonarrSeriesChunkAsync(arrInstance, profileMap, buffer, now, cancellationToken);
+                (int synced, int skipped) = await FlushSonarrSeriesChunkAsync(arrInstance, seriesClient, profileMap, buffer, now, cancellationToken);
                 totalSynced += synced;
                 totalSkipped += skipped;
                 buffer.Clear();
@@ -321,26 +346,27 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
         if (buffer.Count > 0)
         {
-            (int synced, int skipped) = await FlushSonarrSeriesChunkAsync(arrInstance, profileMap, buffer, now, cancellationToken);
+            (int synced, int skipped) = await FlushSonarrSeriesChunkAsync(arrInstance, seriesClient, profileMap, buffer, now, cancellationToken);
             totalSynced += synced;
             totalSkipped += skipped;
             buffer.Clear();
             flushedChunks++;
         }
 
-        _logger.LogTrace("[Sonarr] {InstanceName}: found {SeriesCount} total series",
-            arrInstance.Name, totalSeries);
+        _logger.LogTrace("[{InstanceType}] {InstanceName}: found {SeriesCount} total series",
+            instanceType, arrInstance.Name, totalSeries);
 
-        await CleanupStaleEntriesAsync(arrInstance.Id, InstanceType.Sonarr, now);
+        await CleanupStaleEntriesAsync(arrInstance.Id, instanceType, now);
 
         await CheckpointWalAsync(cancellationToken);
 
-        _logger.LogInformation("[Sonarr] Synced CF scores for {Count} episodes on {InstanceName} ({Skipped} skipped)",
-            totalSynced, arrInstance.Name, totalSkipped);
+        _logger.LogInformation("[{InstanceType}] Synced CF scores for {Count} episodes on {InstanceName} ({Skipped} skipped)",
+            instanceType, totalSynced, arrInstance.Name, totalSkipped);
     }
 
     private async Task<(int Synced, int Skipped)> FlushSonarrSeriesChunkAsync(
         ArrInstance arrInstance,
+        ISonarrClient seriesClient,
         Dictionary<int, ArrQualityProfile> profileMap,
         List<SearchableSeries> chunk,
         DateTimeOffset now,
@@ -353,7 +379,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
         List<Task<SeriesFetch>> fetchTasks = new(chunk.Count);
         foreach (SearchableSeries series in chunk)
         {
-            fetchTasks.Add(FetchSeriesAsync(arrInstance, series, gate, cancellationToken));
+            fetchTasks.Add(FetchSeriesAsync(arrInstance, seriesClient, series, gate, cancellationToken));
         }
 
         SeriesFetch[] fetched = await Task.WhenAll(fetchTasks);
@@ -366,7 +392,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
         // Collect all episodes with files for this chunk of series
         List<(SearchableSeries Series, SearchableEpisode Episode, long FileId, int CfScore, bool IsMonitored)> itemsInChunk = [];
-        List<(long SeriesId, long EpisodeId)> episodesToTouch = [];
+        List<(long SeriesId, long EpisodeId, bool IsMonitored)> episodesToTouch = [];
 
         foreach (SeriesFetch seriesFetch in fetched)
         {
@@ -386,7 +412,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
                 }
                 else
                 {
-                    episodesToTouch.Add((series.Id, episode.Id));
+                    episodesToTouch.Add((series.Id, episode.Id, series.Monitored && episode.Monitored));
                     if (episode.EpisodeFileId > 0)
                     {
                         skipped++;
@@ -394,8 +420,8 @@ public sealed class CustomFormatScoreSyncer : IHandler
                 }
             }
 
-            _logger.LogTrace("[Sonarr] {InstanceName}: series '{SeriesTitle}' (id={SeriesId}) has {TotalEpisodes} episodes, {FileCount} files, {Matched} matched",
-                arrInstance.Name, series.Title, series.Id, episodes.Count, episodeFiles.Count, matched);
+            _logger.LogTrace("[{InstanceType}] {InstanceName}: series '{SeriesTitle}' (id={SeriesId}) has {TotalEpisodes} episodes, {FileCount} files, {Matched} matched",
+                arrInstance.ArrConfig.Type, arrInstance.Name, series.Title, series.Id, episodes.Count, episodeFiles.Count, matched);
         }
 
         if (itemsInChunk.Count > 0)
@@ -403,7 +429,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
             List<long> seriesIds = itemsInChunk.Select(x => x.Series.Id).Distinct().ToList();
             Dictionary<(long, long), CustomFormatScoreEntry> existingEntries = await _eventsContext.CustomFormatScoreEntries
                 .Where(e => e.ArrInstanceId == arrInstance.Id
-                    && e.ItemType == InstanceType.Sonarr
+                    && e.ItemType == arrInstance.ArrConfig.Type
                     && seriesIds.Contains(e.ExternalItemId))
                 .ToDictionaryAsync(e => (e.ExternalItemId, e.EpisodeId));
 
@@ -417,10 +443,10 @@ public sealed class CustomFormatScoreSyncer : IHandler
                     int cutoffScore = profile?.CutoffFormatScore ?? 0;
                     string profileName = profile?.Name ?? "Unknown";
 
-                    string title = $"{series.Title} S{episode.SeasonNumber:D2}E{episode.EpisodeNumber:D2}";
+                    string title = SeekerApps.EpisodeName(arrInstance, series.Title, episode.SeasonNumber, episode.EpisodeNumber, episode.AirDateUtc);
 
                     existingEntries.TryGetValue((series.Id, episode.Id), out CustomFormatScoreEntry? existing);
-                    UpsertCustomFormatScore(existing, arrInstance.Id, series.Id, episode.Id, InstanceType.Sonarr, title, fileId, cfScore, cutoffScore, profileName, isMonitored, now);
+                    UpsertCustomFormatScore(existing, arrInstance.Id, series.Id, episode.Id, arrInstance.ArrConfig.Type, title, fileId, cfScore, cutoffScore, profileName, isMonitored, now, episode.SeasonNumber, episode.AirDateUtc, episode.LastSearchTime);
 
                     synced++;
                 }
@@ -436,23 +462,26 @@ public sealed class CustomFormatScoreSyncer : IHandler
         }
         else
         {
-            _logger.LogTrace("[Sonarr] {InstanceName}: chunk of {ChunkSize} series yielded 0 episodes with files",
-                arrInstance.Name, chunk.Count);
+            _logger.LogTrace("[{InstanceType}] {InstanceName}: chunk of {ChunkSize} series yielded 0 episodes with files",
+                arrInstance.ArrConfig.Type, arrInstance.Name, chunk.Count);
         }
 
         // Touch entries for episodes that exist but have no file (e.g., RSS upgrade in progress)
-        foreach (var group in episodesToTouch.GroupBy(x => x.SeriesId))
+        foreach (IGrouping<(long SeriesId, bool IsMonitored), (long SeriesId, long EpisodeId, bool IsMonitored)> group in episodesToTouch.GroupBy(x => (x.SeriesId, x.IsMonitored)))
         {
+            (long seriesId, bool isMonitored) = group.Key;
             List<long> episodeIds = group.Select(x => x.EpisodeId).ToList();
             foreach (long[] epChunk in episodeIds.Chunk(ChunkSize))
             {
                 List<long> epChunkList = epChunk.ToList();
                 await _eventsContext.CustomFormatScoreEntries
                     .Where(e => e.ArrInstanceId == arrInstance.Id
-                        && e.ItemType == InstanceType.Sonarr
-                        && e.ExternalItemId == group.Key
+                        && e.ItemType == arrInstance.ArrConfig.Type
+                        && e.ExternalItemId == seriesId
                         && epChunkList.Contains(e.EpisodeId))
-                    .ExecuteUpdateAsync(s => s.SetProperty(e => e.LastSyncedAt, now), cancellationToken);
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(e => e.LastSyncedAt, now)
+                        .SetProperty(e => e.IsMonitored, isMonitored), cancellationToken);
             }
         }
 
@@ -463,7 +492,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
                 List<long> failedChunkList = failedChunk.ToList();
                 await _eventsContext.CustomFormatScoreEntries
                     .Where(e => e.ArrInstanceId == arrInstance.Id
-                        && e.ItemType == InstanceType.Sonarr
+                        && e.ItemType == arrInstance.ArrConfig.Type
                         && failedChunkList.Contains(e.ExternalItemId))
                     .ExecuteUpdateAsync(s => s.SetProperty(e => e.LastSyncedAt, now), cancellationToken);
             }
@@ -474,6 +503,7 @@ public sealed class CustomFormatScoreSyncer : IHandler
 
     private async Task<SeriesFetch> FetchSeriesAsync(
         ArrInstance arrInstance,
+        ISonarrClient seriesClient,
         SearchableSeries series,
         SemaphoreSlim gate,
         CancellationToken cancellationToken)
@@ -481,18 +511,237 @@ public sealed class CustomFormatScoreSyncer : IHandler
         await gate.WaitAsync(cancellationToken);
         try
         {
-            Task<List<SearchableEpisode>> episodesTask = _sonarrClient.GetEpisodesAsync(arrInstance, series.Id, cancellationToken);
-            Task<List<ArrEpisodeFile>> episodeFilesTask = _sonarrClient.GetEpisodeFilesAsync(arrInstance, series.Id, cancellationToken);
+            Task<List<SearchableEpisode>> episodesTask = seriesClient.GetEpisodesAsync(arrInstance, series.Id, cancellationToken);
+            Task<List<ArrEpisodeFile>> episodeFilesTask = seriesClient.GetEpisodeFilesAsync(arrInstance, series.Id, cancellationToken);
             await Task.WhenAll(episodesTask, episodeFilesTask);
 
             return new SeriesFetch(series, episodesTask.Result, episodeFilesTask.Result, Failed: false);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "[Sonarr] Failed to fetch episodes for series '{SeriesTitle}' (id={SeriesId}) on {InstanceName}",
-                series.Title, series.Id, arrInstance.Name);
+            _logger.LogWarning(ex, "[{InstanceType}] Failed to fetch episodes for series '{SeriesTitle}' (id={SeriesId}) on {InstanceName}",
+                arrInstance.ArrConfig.Type, series.Title, series.Id, arrInstance.Name);
 
             return new SeriesFetch(series, [], [], Failed: true);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private async Task SyncLidarrAsync(ArrInstance arrInstance, CancellationToken cancellationToken)
+    {
+        await ConfigureSqliteCacheSizeAsync(cancellationToken);
+
+        List<ArrQualityProfile> profiles = await _lidarrClient.GetQualityProfilesAsync(arrInstance);
+        Dictionary<int, ArrQualityProfile> profileMap = profiles.ToDictionary(p => p.Id);
+
+        _logger.LogTrace("[Lidarr] {InstanceName}: fetched {ProfileCount} quality profile(s)",
+            arrInstance.Name, profiles.Count);
+
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+
+        List<SearchableArtist> buffer = new(ChunkSize);
+
+        int totalArtists = 0;
+        int totalSynced = 0;
+        int totalSkipped = 0;
+        int flushedChunks = 0;
+
+        await foreach (SearchableArtist artist in _lidarrClient.StreamAllArtistsAsync(arrInstance, cancellationToken))
+        {
+            totalArtists++;
+            buffer.Add(artist);
+
+            if (buffer.Count >= ChunkSize)
+            {
+                (int synced, int skipped) = await FlushLidarrArtistChunkAsync(arrInstance, profileMap, buffer, now, cancellationToken);
+                totalSynced += synced;
+                totalSkipped += skipped;
+                buffer.Clear();
+                flushedChunks++;
+                await CheckpointWalIfDueAsync(flushedChunks, cancellationToken);
+            }
+        }
+
+        if (buffer.Count > 0)
+        {
+            (int synced, int skipped) = await FlushLidarrArtistChunkAsync(arrInstance, profileMap, buffer, now, cancellationToken);
+            totalSynced += synced;
+            totalSkipped += skipped;
+            buffer.Clear();
+        }
+
+        _logger.LogTrace("[Lidarr] {InstanceName}: found {ArtistCount} total artists",
+            arrInstance.Name, totalArtists);
+
+        await CleanupStaleEntriesAsync(arrInstance.Id, InstanceType.Lidarr, now);
+
+        await CheckpointWalAsync(cancellationToken);
+
+        _logger.LogInformation("[Lidarr] Synced CF scores for {Count} albums on {InstanceName} ({Skipped} skipped)",
+            totalSynced, arrInstance.Name, totalSkipped);
+    }
+
+    private async Task<(int Synced, int Skipped)> FlushLidarrArtistChunkAsync(
+        ArrInstance arrInstance,
+        Dictionary<int, ArrQualityProfile> profileMap,
+        List<SearchableArtist> chunk,
+        DateTimeOffset now,
+        CancellationToken cancellationToken)
+    {
+        int synced = 0;
+        int skipped = 0;
+
+        SemaphoreSlim gate = new(FetchConcurrency);
+        List<Task<ArtistFetch>> fetchTasks = new(chunk.Count);
+        foreach (SearchableArtist artist in chunk)
+        {
+            fetchTasks.Add(FetchArtistAsync(arrInstance, artist, gate, cancellationToken));
+        }
+
+        ArtistFetch[] fetched = await Task.WhenAll(fetchTasks);
+        gate.Dispose();
+
+        List<long> failedArtistIds = fetched
+            .Where(f => f.Failed)
+            .Select(f => f.Artist.Id)
+            .ToList();
+
+        List<(SearchableArtist Artist, SearchableAlbum Album, ArrTrackFile File)> itemsInChunk = [];
+        List<(long ArtistId, long AlbumId, bool IsMonitored)> albumsToTouch = [];
+
+        foreach (ArtistFetch artistFetch in fetched)
+        {
+            SearchableArtist artist = artistFetch.Artist;
+
+            int matched = 0;
+            foreach (SearchableAlbum album in artistFetch.Albums)
+            {
+                bool hasAllTracks = album.Statistics is { TrackFileCount: > 0 } stats && stats.TrackFileCount >= stats.TrackCount;
+
+                // Lidarr scores an album by its first track file
+                ArrTrackFile? first = hasAllTracks
+                    ? artistFetch.TrackFiles.Where(f => f.AlbumId == album.Id).MinBy(f => f.Id)
+                    : null;
+
+                if (first is not null)
+                {
+                    itemsInChunk.Add((artist, album, first));
+                    matched++;
+                }
+                else
+                {
+                    albumsToTouch.Add((artist.Id, album.Id, artist.Monitored && album.Monitored));
+                    if (hasAllTracks)
+                    {
+                        skipped++;
+                    }
+                }
+            }
+
+            _logger.LogTrace("[Lidarr] {InstanceName}: artist '{ArtistName}' (id={ArtistId}) has {TotalAlbums} albums, {FileCount} track files, {Matched} matched",
+                arrInstance.Name, artist.ArtistName, artist.Id, artistFetch.Albums.Count, artistFetch.TrackFiles.Count, matched);
+        }
+
+        if (itemsInChunk.Count > 0)
+        {
+            List<long> artistIds = itemsInChunk.Select(x => x.Artist.Id).Distinct().ToList();
+            Dictionary<(long, long), CustomFormatScoreEntry> existingEntries = await _eventsContext.CustomFormatScoreEntries
+                .Where(e => e.ArrInstanceId == arrInstance.Id
+                    && e.ItemType == InstanceType.Lidarr
+                    && artistIds.Contains(e.ExternalItemId))
+                .ToDictionaryAsync(e => (e.ExternalItemId, e.EpisodeId), cancellationToken);
+
+            bool autoDetect = _eventsContext.ChangeTracker.AutoDetectChangesEnabled;
+            _eventsContext.ChangeTracker.AutoDetectChangesEnabled = false;
+            try
+            {
+                foreach ((SearchableArtist artist, SearchableAlbum album, ArrTrackFile file) in itemsInChunk)
+                {
+                    profileMap.TryGetValue(artist.QualityProfileId, out ArrQualityProfile? profile);
+                    int cutoffScore = profile?.CutoffFormatScore ?? 0;
+                    string profileName = profile?.Name ?? "Unknown";
+
+                    string title = $"{artist.ArtistName} - {album.Title}";
+
+                    existingEntries.TryGetValue((artist.Id, album.Id), out CustomFormatScoreEntry? existing);
+                    UpsertCustomFormatScore(existing, arrInstance.Id, artist.Id, album.Id, InstanceType.Lidarr, title, file.Id, file.CustomFormatScore, cutoffScore, profileName, artist.Monitored && album.Monitored, now, seasonNumber: 0, airDateUtc: album.ReleaseDate, lastSearchTime: album.LastSearchTime);
+
+                    synced++;
+                }
+
+                _eventsContext.ChangeTracker.DetectChanges();
+                await _eventsContext.SaveChangesAsync(cancellationToken);
+                _eventsContext.ChangeTracker.Clear();
+            }
+            finally
+            {
+                _eventsContext.ChangeTracker.AutoDetectChangesEnabled = autoDetect;
+            }
+        }
+        else
+        {
+            _logger.LogTrace("[Lidarr] {InstanceName}: chunk of {ChunkSize} artists yielded 0 albums with track files",
+                arrInstance.Name, chunk.Count);
+        }
+
+        // Keeps partial albums out of stale cleanup
+        foreach (IGrouping<(long ArtistId, bool IsMonitored), (long ArtistId, long AlbumId, bool IsMonitored)> group in albumsToTouch.GroupBy(x => (x.ArtistId, x.IsMonitored)))
+        {
+            (long artistId, bool isMonitored) = group.Key;
+            List<long> albumIds = group.Select(x => x.AlbumId).ToList();
+            foreach (long[] albumChunk in albumIds.Chunk(ChunkSize))
+            {
+                List<long> albumChunkList = albumChunk.ToList();
+                await _eventsContext.CustomFormatScoreEntries
+                    .Where(e => e.ArrInstanceId == arrInstance.Id
+                        && e.ItemType == InstanceType.Lidarr
+                        && e.ExternalItemId == artistId
+                        && albumChunkList.Contains(e.EpisodeId))
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(e => e.LastSyncedAt, now)
+                        .SetProperty(e => e.IsMonitored, isMonitored), cancellationToken);
+            }
+        }
+
+        if (failedArtistIds.Count > 0)
+        {
+            foreach (long[] failedChunk in failedArtistIds.Chunk(ChunkSize))
+            {
+                List<long> failedChunkList = failedChunk.ToList();
+                await _eventsContext.CustomFormatScoreEntries
+                    .Where(e => e.ArrInstanceId == arrInstance.Id
+                        && e.ItemType == InstanceType.Lidarr
+                        && failedChunkList.Contains(e.ExternalItemId))
+                    .ExecuteUpdateAsync(s => s.SetProperty(e => e.LastSyncedAt, now), cancellationToken);
+            }
+        }
+
+        return (synced, skipped);
+    }
+
+    private async Task<ArtistFetch> FetchArtistAsync(
+        ArrInstance arrInstance,
+        SearchableArtist artist,
+        SemaphoreSlim gate,
+        CancellationToken cancellationToken)
+    {
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            Task<List<SearchableAlbum>> albumsTask = _lidarrClient.GetAlbumsAsync(arrInstance, artist.Id, cancellationToken);
+            Task<List<ArrTrackFile>> trackFilesTask = _lidarrClient.GetTrackFilesAsync(arrInstance, artist.Id, cancellationToken);
+            await Task.WhenAll(albumsTask, trackFilesTask);
+
+            return new ArtistFetch(artist, albumsTask.Result, trackFilesTask.Result, Failed: false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "[Lidarr] Failed to fetch albums for artist '{ArtistName}' (id={ArtistId}) on {InstanceName}",
+                artist.ArtistName, artist.Id, arrInstance.Name);
+            return new ArtistFetch(artist, [], [], Failed: true);
         }
         finally
         {
@@ -515,7 +764,10 @@ public sealed class CustomFormatScoreSyncer : IHandler
         int cutoffScore,
         string profileName,
         bool isMonitored,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        int? seasonNumber,
+        DateTimeOffset? airDateUtc,
+        DateTimeOffset? lastSearchTime)
     {
         if (existing is not null)
         {
@@ -546,6 +798,9 @@ public sealed class CustomFormatScoreSyncer : IHandler
             existing.Title = title;
             existing.IsMonitored = isMonitored;
             existing.LastSyncedAt = now;
+            existing.SeasonNumber = seasonNumber;
+            existing.AirDateUtc = airDateUtc;
+            existing.LastSearchTime = lastSearchTime;
         }
         else
         {
@@ -562,6 +817,9 @@ public sealed class CustomFormatScoreSyncer : IHandler
                 QualityProfileName = profileName,
                 IsMonitored = isMonitored,
                 LastSyncedAt = now,
+                SeasonNumber = seasonNumber,
+                AirDateUtc = airDateUtc,
+                LastSearchTime = lastSearchTime,
             });
 
             // Record initial score in history
@@ -587,37 +845,29 @@ public sealed class CustomFormatScoreSyncer : IHandler
     private async Task CleanupStaleEntriesAsync(
         Guid arrInstanceId, InstanceType instanceType, DateTimeOffset syncStartTime)
     {
-        List<long> staleItemIds = await _eventsContext.CustomFormatScoreEntries
-            .Where(e => e.ArrInstanceId == arrInstanceId
-                && e.ItemType == instanceType
-                && e.LastSyncedAt < syncStartTime)
-            .Select(e => e.ExternalItemId)
-            .Distinct()
-            .ToListAsync();
-
-        if (staleItemIds.Count == 0)
-        {
-            return;
-        }
-
-        await _eventsContext.CustomFormatScoreEntries
+        int deletedEntries = await _eventsContext.CustomFormatScoreEntries
             .Where(e => e.ArrInstanceId == arrInstanceId
                 && e.ItemType == instanceType
                 && e.LastSyncedAt < syncStartTime)
             .ExecuteDeleteAsync();
 
-        foreach (long[] chunk in staleItemIds.Chunk(ChunkSize))
+        if (deletedEntries == 0)
         {
-            List<long> chunkList = chunk.ToList();
-            await _eventsContext.CustomFormatScoreHistory
-                .Where(h => h.ArrInstanceId == arrInstanceId
-                    && h.ItemType == instanceType
-                    && chunkList.Contains(h.ExternalItemId))
-                .ExecuteDeleteAsync();
+            return;
         }
 
-        _logger.LogTrace("Cleaned up {Count} stale CF score item(s) for instance {InstanceId}",
-            staleItemIds.Count, arrInstanceId);
+        // Match on EpisodeId too, so a removed album or episode keeps its siblings' history
+        await _eventsContext.CustomFormatScoreHistory
+            .Where(h => h.ArrInstanceId == arrInstanceId
+                && h.ItemType == instanceType
+                && !_eventsContext.CustomFormatScoreEntries.Any(e => e.ArrInstanceId == h.ArrInstanceId
+                    && e.ItemType == h.ItemType
+                    && e.ExternalItemId == h.ExternalItemId
+                    && e.EpisodeId == h.EpisodeId))
+            .ExecuteDeleteAsync();
+
+        _logger.LogTrace("Cleaned up {Count} stale CF score entries for instance {InstanceId}",
+            deletedEntries, arrInstanceId);
     }
 
     /// <summary>

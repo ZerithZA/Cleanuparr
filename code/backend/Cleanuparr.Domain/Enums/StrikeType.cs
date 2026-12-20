@@ -8,4 +8,10 @@ public enum StrikeType
     SlowSpeed,
     SlowTime,
     DeadTorrent,
+    Errored,
+
+    /// <summary>
+    /// Text this build does not know.
+    /// </summary>
+    Unknown = EnumSentinel.UnknownValue,
 }

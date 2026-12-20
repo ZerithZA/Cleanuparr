@@ -19,4 +19,19 @@ public interface IRadarrClient : IArrClient
     /// Fetches custom format scores for movie files in batches
     /// </summary>
     Task<Dictionary<long, int>> GetMovieFileScoresAsync(ArrInstance arrInstance, List<long> movieFileIds);
+
+    /// <summary>
+    /// Fetches the ids of movies Radarr grabbed since the given time.
+    /// </summary>
+    Task<HashSet<long>> GetRecentlyGrabbedMovieIdsAsync(ArrInstance arrInstance, DateTimeOffset since, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Fetches every movie Radarr lists as missing, filtered by monitored state.
+    /// </summary>
+    Task<List<SearchableMovie>> GetMissingMoviesAsync(ArrInstance arrInstance, bool monitored, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Fetches every movie Radarr lists as a cutoff-unmet upgrade, filtered by monitored state.
+    /// </summary>
+    Task<List<SearchableMovie>> GetCutoffUnmetMoviesAsync(ArrInstance arrInstance, bool monitored, CancellationToken cancellationToken = default);
 }

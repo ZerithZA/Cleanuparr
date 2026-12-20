@@ -11,5 +11,11 @@ public enum NotificationEventType
     DownloadCleaned,
     CategoryChanged,
     SearchTriggered,
-    SearchItemGrabbed
+    SearchItemGrabbed,
+    DownloadStopped,
+    ForceImported,
+    ErroredStrike,
+    SeekerCycleCompleted,
+    OrphanedFileMoved,
+    OrphanedFilePurged
 }

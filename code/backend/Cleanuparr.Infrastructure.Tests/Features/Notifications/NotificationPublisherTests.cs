@@ -1,12 +1,12 @@
-﻿using Cleanuparr.Domain.Entities.Arr.Queue;
+using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.Notifications;
 using Cleanuparr.Infrastructure.Features.Notifications.Models;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Infrastructure.Tests.TestHelpers;
-using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
+using System.Threading.Channels;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
@@ -19,16 +19,14 @@ public class NotificationPublisherTests
 {
     private readonly ILogger<NotificationPublisher> _logger;
     private readonly IDryRunInterceptor _dryRunInterceptor;
-    private readonly INotificationConfigurationService _configService;
-    private readonly INotificationProviderFactory _providerFactory;
+    private readonly Channel<NotificationMessage> _notificationQueue;
     private readonly NotificationPublisher _publisher;
 
     public NotificationPublisherTests()
     {
         _logger = Substitute.For<ILogger<NotificationPublisher>>();
         _dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
-        _configService = Substitute.For<INotificationConfigurationService>();
-        _providerFactory = Substitute.For<INotificationProviderFactory>();
+        _notificationQueue = Channel.CreateUnbounded<NotificationMessage>();
 
         _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
             .ReturnsForAnyArgs(ci => ci.ArgAt<Func<Task>>(0).Invoke());
@@ -36,11 +34,10 @@ public class NotificationPublisherTests
         _publisher = new NotificationPublisher(
             _logger,
             _dryRunInterceptor,
-            _configService,
-            _providerFactory);
+            _notificationQueue.Writer);
     }
 
-    private void SetupContext(InstanceType instanceType = InstanceType.Sonarr)
+    private void SetupContext(InstanceType instanceType = InstanceType.Sonarr, QueueBook? book = null)
     {
         var record = new QueueRecord
         {
@@ -48,7 +45,8 @@ public class NotificationPublisherTests
             Title = "Test Show",
             DownloadId = "ABCD1234",
             Status = "Downloading",
-            Protocol = "torrent"
+            Protocol = "torrent",
+            Book = book
         };
 
         ContextProvider.Set(nameof(QueueRecord), record);
@@ -78,29 +76,21 @@ public class NotificationPublisherTests
     #region NotifyStrike Tests
 
     [Fact]
-    public async Task NotifyStrike_WithStalledStrike_SendsNotification()
+    public async Task NotifyStrike_WithStalledStrike_PublishesNotification()
     {
         // Arrange
         SetupContext();
         var rule = new StallRule { Name = "Test Rule" };
         ContextProvider.Set<QueueRule>(rule);
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.StalledStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyStrike(StrikeType.Stalled, 1);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.StalledStrike &&
-                 c.Data.ContainsKey("Strike type") &&
-                 c.Data["Strike type"] == "Stalled"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.StalledStrike);
+        m.Context.Data.ShouldContainKey("Strike type");
+        m.Context.Data["Strike type"].ShouldBe("Stalled");
     }
 
     [Fact]
@@ -109,26 +99,39 @@ public class NotificationPublisherTests
         // Arrange
         SetupContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.FailedImportStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyStrike(StrikeType.FailedImport, 2);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.FailedImportStrike &&
-                 c.Data["Strike count"] == "2"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.FailedImportStrike);
+        m.Context.Data["Strike count"].ShouldBe("2");
+    }
+
+    [Theory]
+    [InlineData(InstanceType.Readarr)]
+    [InlineData(InstanceType.Chaptarr)]
+    public async Task NotifyStrike_WithBookCover_SetsContextImage(InstanceType instanceType)
+    {
+        // Arrange
+        QueueBook book = new()
+        {
+            Images = [new ReadarrImage { CoverType = "cover", Url = new Uri("http://cover") }]
+        };
+        SetupContext(instanceType, book);
+
+        // Act
+        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Image.ShouldBe(new Uri("http://cover"));
     }
 
     [Theory]
     [InlineData(StrikeType.Stalled, NotificationEventType.StalledStrike)]
     [InlineData(StrikeType.DownloadingMetadata, NotificationEventType.StalledStrike)]
+    [InlineData(StrikeType.Errored, NotificationEventType.ErroredStrike)]
     [InlineData(StrikeType.FailedImport, NotificationEventType.FailedImportStrike)]
     [InlineData(StrikeType.SlowSpeed, NotificationEventType.SlowSpeedStrike)]
     [InlineData(StrikeType.SlowTime, NotificationEventType.SlowTimeStrike)]
@@ -142,19 +145,12 @@ public class NotificationPublisherTests
             ContextProvider.Set<QueueRule>(rule);
         }
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(expectedEventType)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyStrike(strikeType, 1);
 
         // Assert
-        await _configService.Received(1).GetProvidersForEventAsync(expectedEventType);
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(expectedEventType);
     }
 
     [Fact]
@@ -163,42 +159,7 @@ public class NotificationPublisherTests
         // Act & Assert
         await _publisher.NotifyStrike(StrikeType.DeadTorrent, 3);
 
-        await _configService.DidNotReceive().GetProvidersForEventAsync(Arg.Any<NotificationEventType>());
-    }
-
-    [Fact]
-    public async Task NotifyStrike_WhenNoProviders_DoesNotThrow()
-    {
-        // Arrange
-        SetupContext();
-        _configService.GetProvidersForEventAsync(Arg.Any<NotificationEventType>())
-            .Returns(new List<NotificationProviderDto>());
-
-        // Act & Assert - Should not throw
-        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
-    }
-
-    [Fact]
-    public async Task NotifyStrike_WhenProviderThrows_LogsWarningAndContinues()
-    {
-        // Arrange
-        SetupContext();
-
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-        provider.SendNotificationAsync(Arg.Any<NotificationContext>())
-            .ThrowsAsync(new Exception("Provider failed"));
-
-        _configService.GetProvidersForEventAsync(Arg.Any<NotificationEventType>())
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
-        // Act - Should not throw
-        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
-
-        // Assert
-        _logger.ReceivedLogContaining(LogLevel.Warning, "Failed to send notification");
+        _notificationQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -207,20 +168,12 @@ public class NotificationPublisherTests
         // Arrange
         SetupContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.FailedImportStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Data["Url"] == "http://sonarr.local/"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Data["Url"].ShouldBe("http://sonarr.local/");
     }
 
     #endregion
@@ -228,28 +181,20 @@ public class NotificationPublisherTests
     #region NotifyQueueItemDeleted Tests
 
     [Fact]
-    public async Task NotifyQueueItemDeleted_SendsNotificationWithCorrectContext()
+    public async Task NotifyQueueItemDeleted_PublishesNotificationWithCorrectContext()
     {
         // Arrange
         SetupContext();
-
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.QueueItemDeleted)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
 
         // Act
         await _publisher.NotifyQueueItemDeleted(true, DeleteReason.Stalled);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.QueueItemDeleted &&
-                 c.Data["Reason"] == "Stalled" &&
-                 c.Data["Removed from client?"] == "True" &&
-                 c.Severity == EventSeverity.Important));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.QueueItemDeleted);
+        m.Context.Data["Reason"].ShouldBe("Stalled");
+        m.Context.Data["Removed from client?"].ShouldBe("True");
+        m.Context.Severity.ShouldBe(EventSeverity.Important);
     }
 
     [Fact]
@@ -258,21 +203,13 @@ public class NotificationPublisherTests
         // Arrange
         SetupContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.QueueItemDeleted)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyQueueItemDeleted(false, DeleteReason.AllFilesBlocked);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Data["Removed from client?"] == "False" &&
-                 c.Data["Reason"] == "AllFilesBlocked"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Data["Removed from client?"].ShouldBe("False");
+        m.Context.Data["Reason"].ShouldBe("AllFilesBlocked");
     }
 
     #endregion
@@ -280,29 +217,21 @@ public class NotificationPublisherTests
     #region NotifyDownloadCleaned Tests
 
     [Fact]
-    public async Task NotifyDownloadCleaned_SendsNotificationWithCorrectContext()
+    public async Task NotifyDownloadCleaned_PublishesNotificationWithCorrectContext()
     {
         // Arrange
         SetupDownloadCleanerContext();
-
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.DownloadCleaned)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
 
         // Act
         await _publisher.NotifyDownloadCleaned(2.5, TimeSpan.FromHours(48), "movies", CleanReason.MaxRatioReached);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.DownloadCleaned &&
-                 c.Description == "Test Download" &&
-                 c.Data["Category"] == "movies" &&
-                 c.Data["Ratio"] == "2.5" &&
-                 c.Data["Seeding hours"] == "48"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.DownloadCleaned);
+        m.Context.Description.ShouldBe("Test Download");
+        m.Context.Data["Category"].ShouldBe("movies");
+        m.Context.Data["Ratio"].ShouldBe("2.5");
+        m.Context.Data["Seeding hours"].ShouldBe("48");
     }
 
     [Fact]
@@ -310,25 +239,12 @@ public class NotificationPublisherTests
     {
         // Arrange
         SetupDownloadCleanerContext();
-
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-        NotificationContext? capturedContext = null;
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.DownloadCleaned)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-        provider.SendNotificationAsync(Arg.Any<NotificationContext>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => capturedContext = ci.ArgAt<NotificationContext>(0));
-
         // Act
         await _publisher.NotifyDownloadCleaned(1.0, TimeSpan.FromHours(24.7), "tv", CleanReason.MaxSeedTimeReached);
 
         // Assert
-        capturedContext.ShouldNotBeNull();
-        capturedContext.Data["Seeding hours"].ShouldBe("25"); // Rounds to 25
+        NotificationMessage captured = _notificationQueue.ShouldHaveSingle();
+        captured.Context.Data["Seeding hours"].ShouldBe("25");
     }
 
     [Fact]
@@ -338,21 +254,136 @@ public class NotificationPublisherTests
         SetupDownloadCleanerContext();
         ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.DownloadCleaned)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyDownloadCleaned(2.5, TimeSpan.FromHours(48), "movies", CleanReason.MaxRatioReached);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Data.ContainsKey("Url") &&
-                 c.Data["Url"] == "https://qbit.external.com/"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Data.ShouldContainKey("Url");
+        m.Context.Data["Url"].ShouldBe("https://qbit.external.com/");
+    }
+
+    #endregion
+
+    #region NotifyOrphanedFile Tests
+
+    [Fact]
+    public async Task NotifyOrphanedFileMoved_PublishesNotificationWithCorrectContext()
+    {
+        // Arrange
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
+
+        // Act
+        await _publisher.NotifyOrphanedFileMoved("/data/Movie", "/orphaned/Movie_1");
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.OrphanedFileMoved);
+        m.Context.Title.ShouldBe("Moved orphaned entry");
+        m.Context.Description.ShouldBe("Movie");
+        m.Context.Data["Source"].ShouldBe("/data/Movie");
+        m.Context.Data["Destination"].ShouldBe("/orphaned/Movie_1");
+        m.Context.Data["Url"].ShouldBe("https://qbit.external.com/");
+    }
+
+    [Fact]
+    public async Task NotifyOrphanedFilePurged_PublishesNotificationWithCorrectContext()
+    {
+        // Arrange
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
+
+        // Act
+        await _publisher.NotifyOrphanedFilePurged("/orphaned/Movie", 72);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.OrphanedFilePurged);
+        m.Context.Title.ShouldBe("Purged orphaned entry");
+        m.Context.Description.ShouldBe("Movie");
+        m.Context.Data["Path"].ShouldBe("/orphaned/Movie");
+        m.Context.Data["Purge after hours"].ShouldBe("72");
+        m.Context.Data["Url"].ShouldBe("https://qbit.external.com/");
+    }
+
+    [Fact]
+    public async Task NotifyOrphanedFileMoved_WhenExceptionOccurs_LogsError()
+    {
+        // Arrange
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ThrowsAsync(new Exception("Error"));
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
+
+        // Act
+        await _publisher.NotifyOrphanedFileMoved("/data/Movie", "/orphaned/Movie");
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify orphaned file moved").ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task NotifyOrphanedFilePurged_WhenExceptionOccurs_LogsError()
+    {
+        // Arrange
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ThrowsAsync(new Exception("Error"));
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
+
+        // Act
+        await _publisher.NotifyOrphanedFilePurged("/orphaned/Movie", 72);
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify orphaned file purged").ShouldBeTrue();
+    }
+
+    #endregion
+
+    #region NotifyDownloadStopped Tests
+
+    [Fact]
+    public async Task NotifyDownloadStopped_PublishesNotificationWithCorrectContext()
+    {
+        // Arrange
+        SetupDownloadCleanerContext();
+
+        // Act
+        await _publisher.NotifyDownloadStopped(2.5, TimeSpan.FromHours(48), "movies", CleanReason.MaxRatioReached);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.DownloadStopped);
+        m.Context.Description.ShouldBe("Test Download is no longer seeding. It stays in the download client and its files stay on disk.");
+        m.Context.Data["Category"].ShouldBe("movies");
+        m.Context.Data["Ratio"].ShouldBe("2.5");
+        m.Context.Data["Seeding hours"].ShouldBe("48");
+    }
+
+    [Fact]
+    public async Task NotifyDownloadStopped_WithSeedingTime_RoundsToWholeHours()
+    {
+        // Arrange
+        SetupDownloadCleanerContext();
+        // Act
+        await _publisher.NotifyDownloadStopped(1.0, TimeSpan.FromHours(24.7), "tv", CleanReason.MaxSeedTimeReached);
+
+        // Assert
+        NotificationMessage captured = _notificationQueue.ShouldHaveSingle();
+        captured.Context.Data["Seeding hours"].ShouldBe("25"); // Rounds to 25
+    }
+
+    [Fact]
+    public async Task NotifyDownloadStopped_WithDownloadClientUrl_IncludesUrlInNotification()
+    {
+        // Arrange
+        SetupDownloadCleanerContext();
+        ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, new Uri("https://qbit.external.com"));
+
+        // Act
+        await _publisher.NotifyDownloadStopped(2.5, TimeSpan.FromHours(48), "movies", CleanReason.MaxRatioReached);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Data.ShouldContainKey("Url");
+        m.Context.Data["Url"].ShouldBe("https://qbit.external.com/");
     }
 
     #endregion
@@ -365,23 +396,15 @@ public class NotificationPublisherTests
         // Arrange
         SetupDownloadCleanerContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.CategoryChanged)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyCategoryChanged("tv-sonarr", "seeding", false);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.CategoryChanged &&
-                 c.Title == "Category changed" &&
-                 c.Data["Old category"] == "tv-sonarr" &&
-                 c.Data["New category"] == "seeding"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.CategoryChanged);
+        m.Context.Title.ShouldBe("Category changed");
+        m.Context.Data["Old category"].ShouldBe("tv-sonarr");
+        m.Context.Data["New category"].ShouldBe("seeding");
     }
 
     [Fact]
@@ -389,29 +412,16 @@ public class NotificationPublisherTests
     {
         // Arrange
         SetupDownloadCleanerContext();
-
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-        NotificationContext? capturedContext = null;
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.CategoryChanged)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-        provider.SendNotificationAsync(Arg.Any<NotificationContext>())
-            .Returns(Task.CompletedTask)
-            .AndDoes(ci => capturedContext = ci.ArgAt<NotificationContext>(0));
-
         // Act
         await _publisher.NotifyCategoryChanged("", "seeded", true);
 
         // Assert
-        capturedContext.ShouldNotBeNull();
-        capturedContext.Title.ShouldBe("Tag added");
-        capturedContext.Data.ContainsKey("Tag").ShouldBeTrue();
-        capturedContext.Data["Tag"].ShouldBe("seeded");
-        capturedContext.Data.ContainsKey("Old category").ShouldBeFalse();
-        capturedContext.Data.ContainsKey("New category").ShouldBeFalse();
+        NotificationMessage captured = _notificationQueue.ShouldHaveSingle();
+        captured.Context.Title.ShouldBe("Tag added");
+        captured.Context.Data.ShouldContainKey("Tag");
+        captured.Context.Data["Tag"].ShouldBe("seeded");
+        captured.Context.Data.ShouldNotContainKey("Old category");
+        captured.Context.Data.ShouldNotContainKey("New category");
     }
 
     [Fact]
@@ -420,20 +430,12 @@ public class NotificationPublisherTests
         // Arrange
         SetupDownloadCleanerContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.CategoryChanged)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         // Act
         await _publisher.NotifyCategoryChanged("old", "new", false);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Severity == EventSeverity.Information));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Severity.ShouldBe(EventSeverity.Information);
     }
 
     #endregion
@@ -441,66 +443,10 @@ public class NotificationPublisherTests
     #region SendNotificationAsync Tests (through notify methods)
 
     [Fact]
-    public async Task SendNotificationAsync_WhenMultipleProviders_SendsToAll()
-    {
-        // Arrange
-        SetupContext();
-
-        var providerDto1 = CreateProviderDto("Provider1");
-        var providerDto2 = CreateProviderDto("Provider2");
-        var provider1 = Substitute.For<INotificationProvider>();
-        var provider2 = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.FailedImportStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto1, providerDto2 });
-        _providerFactory.CreateProvider(providerDto1)
-            .Returns(provider1);
-        _providerFactory.CreateProvider(providerDto2)
-            .Returns(provider2);
-
-        // Act
-        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
-
-        // Assert
-        await provider1.Received(1).SendNotificationAsync(Arg.Any<NotificationContext>());
-        await provider2.Received(1).SendNotificationAsync(Arg.Any<NotificationContext>());
-    }
-
-    [Fact]
-    public async Task SendNotificationAsync_WhenOneProviderFails_OthersStillSend()
-    {
-        // Arrange
-        SetupContext();
-
-        var providerDto1 = CreateProviderDto("Provider1");
-        var providerDto2 = CreateProviderDto("Provider2");
-        var provider1 = Substitute.For<INotificationProvider>();
-        var provider2 = Substitute.For<INotificationProvider>();
-
-        provider1.SendNotificationAsync(Arg.Any<NotificationContext>())
-            .ThrowsAsync(new Exception("Failed"));
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.FailedImportStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto1, providerDto2 });
-        _providerFactory.CreateProvider(providerDto1)
-            .Returns(provider1);
-        _providerFactory.CreateProvider(providerDto2)
-            .Returns(provider2);
-
-        // Act
-        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
-
-        // Assert - Provider2 should still be called
-        await provider2.Received(1).SendNotificationAsync(Arg.Any<NotificationContext>());
-    }
-
-    [Fact]
     public async Task SendNotificationAsync_UsesDryRunInterceptor()
     {
         // Arrange
         SetupContext();
-        _configService.GetProvidersForEventAsync(Arg.Any<NotificationEventType>())
-            .Returns(new List<NotificationProviderDto>());
 
         // Act
         await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
@@ -509,6 +455,21 @@ public class NotificationPublisherTests
         await _dryRunInterceptor.Received(1).InterceptAsync(
             Arg.Any<Func<Task>>(),
             Arg.Any<string?>());
+    }
+
+    [Fact]
+    public async Task SendNotificationAsync_WhenDryRun_DoesNotPublish()
+    {
+        // Arrange
+        SetupContext();
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .Returns(Task.CompletedTask);
+
+        // Act
+        await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
+
+        // Assert
+        _notificationQueue.Reader.Count.ShouldBe(0);
     }
 
     #endregion
@@ -529,7 +490,7 @@ public class NotificationPublisherTests
         await _publisher.NotifyStrike(StrikeType.FailedImport, 1);
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "failed to notify strike");
+        _logger.HasLogContaining(LogLevel.Error, "failed to notify strike").ShouldBeTrue();
     }
 
     [Fact]
@@ -545,7 +506,7 @@ public class NotificationPublisherTests
         await _publisher.NotifyQueueItemDeleted(true, DeleteReason.Stalled);
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "Failed to notify queue item deleted");
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify queue item deleted").ShouldBeTrue();
     }
 
     [Fact]
@@ -561,7 +522,23 @@ public class NotificationPublisherTests
         await _publisher.NotifyDownloadCleaned(1.0, TimeSpan.FromHours(1), "test", CleanReason.MaxRatioReached);
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "Failed to notify download cleaned");
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify download cleaned").ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task NotifyDownloadStopped_WhenExceptionOccurs_LogsError()
+    {
+        // Arrange
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ThrowsAsync(new Exception("Error"));
+
+        SetupDownloadCleanerContext();
+
+        // Act
+        await _publisher.NotifyDownloadStopped(1.0, TimeSpan.FromHours(1), "test", CleanReason.MaxRatioReached);
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify download stopped").ShouldBeTrue();
     }
 
     [Fact]
@@ -577,7 +554,7 @@ public class NotificationPublisherTests
         await _publisher.NotifyCategoryChanged("old", "new", false);
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "Failed to notify category changed");
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify category changed").ShouldBeTrue();
     }
 
     #endregion
@@ -585,43 +562,24 @@ public class NotificationPublisherTests
     #region NotifySearchItemGrabbed Tests
 
     [Fact]
-    public async Task NotifySearchItemGrabbed_SendsNotificationWithCorrectContext()
+    public async Task NotifySearchItemGrabbed_PublishesNotificationWithCorrectContext()
     {
         // Arrange
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.SearchItemGrabbed)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto)
-            .Returns(provider);
-
         var grabbedItems = new List<string> { "Movie.A.2024.1080p", "Movie.A.2024.720p" };
 
         // Act
         await _publisher.NotifySearchItemGrabbed("Movie A", grabbedItems, InstanceType.Radarr, "http://radarr.local:7878");
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.EventType == NotificationEventType.SearchItemGrabbed &&
-                 c.Title == "Download grabbed" &&
-                 c.Description == "Movie A" &&
-                 c.Severity == EventSeverity.Information &&
-                 c.Data["Item"] == "Movie A" &&
-                 c.Data["Grabbed"] == "Movie.A.2024.1080p, Movie.A.2024.720p" &&
-                 c.Data["Instance type"] == "Radarr" &&
-                 c.Data["Url"] == "http://radarr.local:7878"));
-    }
-
-    [Fact]
-    public async Task NotifySearchItemGrabbed_WhenNoProviders_DoesNotThrow()
-    {
-        // Arrange
-        _configService.GetProvidersForEventAsync(NotificationEventType.SearchItemGrabbed)
-            .Returns(new List<NotificationProviderDto>());
-
-        // Act & Assert - Should not throw
-        await _publisher.NotifySearchItemGrabbed("Movie A", ["Movie.A.2024"], InstanceType.Radarr, "http://localhost:7878");
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.SearchItemGrabbed);
+        m.Context.Title.ShouldBe("Download grabbed");
+        m.Context.Description.ShouldBe("Movie A");
+        m.Context.Severity.ShouldBe(EventSeverity.Information);
+        m.Context.Data["Item"].ShouldBe("Movie A");
+        m.Context.Data["Grabbed"].ShouldBe("Movie.A.2024.1080p, Movie.A.2024.720p");
+        m.Context.Data["Instance type"].ShouldBe("Radarr");
+        m.Context.Data["Url"].ShouldBe("http://radarr.local:7878");
     }
 
     [Fact]
@@ -635,34 +593,102 @@ public class NotificationPublisherTests
         await _publisher.NotifySearchItemGrabbed("Movie A", ["Movie.A.2024"], InstanceType.Radarr, "http://localhost:7878");
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "Failed to notify search item grabbed");
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify search item grabbed").ShouldBeTrue();
     }
 
     #endregion
 
-    #region Helper Methods
+    #region NotifySeekerCycleCompleted Tests
 
-    private static NotificationProviderDto CreateProviderDto(string name = "TestProvider")
+    [Fact]
+    public async Task NotifySeekerCycleCompleted_PublishesNotificationWithCorrectContext()
     {
-        return new NotificationProviderDto
-        {
-            Id = Guid.NewGuid(),
-            Name = name,
-            Type = NotificationProviderType.Notifiarr,
-            IsEnabled = true,
-            Events = new NotificationEventFlags
-            {
-                OnFailedImportStrike = true,
-                OnStalledStrike = true,
-                OnSlowStrike = true,
-                OnQueueItemDeleted = true,
-                OnDownloadCleaned = true,
-                OnCategoryChanged = true,
-                OnSearchTriggered = true,
-                OnSearchItemGrabbed = true
-            },
-            Configuration = new { ApiKey = "test", ChannelId = "123" }
-        };
+        // Arrange
+        SetupContext(InstanceType.Radarr);
+
+        // Act
+        await _publisher.NotifySeekerCycleCompleted("Radarr Main", TimeSpan.FromHours(5) + TimeSpan.FromMinutes(30), 120, 14, 6);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.SeekerCycleCompleted);
+        m.Context.EventType.ShouldBe(NotificationEventType.SeekerCycleCompleted);
+        m.Context.Severity.ShouldBe(EventSeverity.Information);
+        m.Context.Data["Instance"].ShouldBe("Radarr Main");
+        m.Context.Data["Instance type"].ShouldBe("Radarr");
+        m.Context.Data["Url"].ShouldBe("http://sonarr.local/");
+        m.Context.Data["Duration"].ShouldBe("5h 30m");
+        m.Context.Data["Searched"].ShouldBe("120");
+        m.Context.Data["Grabbed"].ShouldBe("14");
+        m.Context.Data["Upgrades grabbed"].ShouldBe("6");
+    }
+
+    [Fact]
+    public async Task NotifySeekerCycleCompleted_WithMultiDayDuration_FormatsDaysAndHours()
+    {
+        // Arrange
+        SetupContext();
+
+        // Act
+        await _publisher.NotifySeekerCycleCompleted("Sonarr", TimeSpan.FromDays(3) + TimeSpan.FromHours(4) + TimeSpan.FromMinutes(20), 1, 1, 0);
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Data["Duration"].ShouldBe("3d 4h");
+    }
+
+    [Fact]
+    public async Task NotifySeekerCycleCompleted_WhenExceptionOccurs_LogsError()
+    {
+        // Arrange
+        SetupContext();
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ThrowsAsync(new Exception("Error"));
+
+        // Act
+        await _publisher.NotifySeekerCycleCompleted("Sonarr", TimeSpan.FromHours(1), 1, 1, 0);
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify seeker cycle completed").ShouldBeTrue();
+    }
+
+    #endregion
+
+    #region NotifyForceImported Tests
+
+    [Fact]
+    public async Task NotifyForceImported_PublishesNotificationWithCorrectContext()
+    {
+        // Arrange
+        SetupContext();
+
+        // Act
+        await _publisher.NotifyForceImported();
+
+        // Assert
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.EventType.ShouldBe(NotificationEventType.ForceImported);
+        m.Context.Title.ShouldBe("Imported a download the arr had blocked");
+        m.Context.Description.ShouldBe("Test Show");
+        m.Context.Severity.ShouldBe(EventSeverity.Important);
+        m.Context.Data["Hash"].ShouldBe("abcd1234");
+        m.Context.Data["Instance type"].ShouldBe("Sonarr");
+        m.Context.Data["Url"].ShouldBe("http://sonarr.local/");
+    }
+
+    [Fact]
+    public async Task NotifyForceImported_WhenExceptionOccurs_LogsError()
+    {
+        // Arrange
+        SetupContext();
+        _dryRunInterceptor.InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ThrowsAsync(new Exception("Error"));
+
+        // Act
+        await _publisher.NotifyForceImported();
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Error, "Failed to notify force imported").ShouldBeTrue();
     }
 
     #endregion
@@ -685,19 +711,13 @@ public class NotificationPublisherTests
         // Arrange
         SetupLazyLibrarianContext();
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.QueueItemDeleted)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto).Returns(provider);
-
         // Act
         await _publisher.NotifyQueueItemDeleted(true, DeleteReason.Stalled);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Description == "Frankenstein" && c.Data["Hash"] == "bookhash1"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Description.ShouldBe("Frankenstein");
+        m.Context.Data["Hash"].ShouldBe("bookhash1");
     }
 
     [Fact]
@@ -707,19 +727,13 @@ public class NotificationPublisherTests
         SetupLazyLibrarianContext();
         ContextProvider.Set<QueueRule>(new StallRule { Name = "Test Rule" });
 
-        var providerDto = CreateProviderDto();
-        var provider = Substitute.For<INotificationProvider>();
-
-        _configService.GetProvidersForEventAsync(NotificationEventType.StalledStrike)
-            .Returns(new List<NotificationProviderDto> { providerDto });
-        _providerFactory.CreateProvider(providerDto).Returns(provider);
-
         // Act
         await _publisher.NotifyStrike(StrikeType.Stalled, 1);
 
         // Assert
-        await provider.Received(1).SendNotificationAsync(Arg.Is<NotificationContext>(
-            c => c.Description == "Frankenstein" && c.Data["Hash"] == "bookhash1"));
+        NotificationMessage m = _notificationQueue.ShouldHaveSingle();
+        m.Context.Description.ShouldBe("Frankenstein");
+        m.Context.Data["Hash"].ShouldBe("bookhash1");
     }
 
     #endregion

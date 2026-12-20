@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Cleanuparr.Domain.Entities.Arr;
+using Cleanuparr.Domain.Entities.Arr.ManualImport;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr;
@@ -102,69 +103,6 @@ public class ArrClientTests
 
     #endregion
 
-    #region GetActiveDownloadCountAsync
-
-    [Fact]
-    public async Task GetActiveDownloadCountAsync_EmptyQueue_ReturnsZero()
-    {
-        // Arrange
-        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(
-            new QueueListResponse { TotalRecords = 0, Records = Array.Empty<QueueRecord>() })));
-
-        // Act
-        var count = await _client.GetActiveDownloadCountAsync(_arrInstance);
-
-        // Assert
-        count.ShouldBe(0);
-    }
-
-    [Fact]
-    public async Task GetActiveDownloadCountAsync_CountsRecordsWithSizeLeftAboveZero()
-    {
-        // Arrange — 3 records, only 2 have SizeLeft > 0
-        var records = new[]
-        {
-            BuildRecord(1, sizeLeft: 100),
-            BuildRecord(2, sizeLeft: 0),
-            BuildRecord(3, sizeLeft: 50),
-        };
-        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(
-            new QueueListResponse { TotalRecords = records.Length, Records = records })));
-
-        // Act
-        var count = await _client.GetActiveDownloadCountAsync(_arrInstance);
-
-        // Assert
-        count.ShouldBe(2);
-    }
-
-    [Fact]
-    public async Task GetActiveDownloadCountAsync_MultiPage_AccumulatesAcrossPages()
-    {
-        // Arrange — page 1: 2 active of 2; page 2: 1 active of 2; total = 4 records
-        int call = 0;
-        _httpMessageHandler.SetupResponse((_, _) =>
-        {
-            call++;
-            QueueRecord[] records = call switch
-            {
-                1 => new[] { BuildRecord(1, sizeLeft: 10), BuildRecord(2, sizeLeft: 10) },
-                2 => new[] { BuildRecord(3, sizeLeft: 0), BuildRecord(4, sizeLeft: 5) },
-                _ => Array.Empty<QueueRecord>(),
-            };
-            return Task.FromResult(JsonResponse(new QueueListResponse { TotalRecords = 4, Records = records }));
-        });
-
-        // Act
-        var count = await _client.GetActiveDownloadCountAsync(_arrInstance);
-
-        // Assert
-        count.ShouldBe(3);
-        _httpMessageHandler.CapturedRequests.Count.ShouldBe(2);
-    }
-
-    #endregion
-
     #region DeleteQueueItemAsync
 
     [Fact]
@@ -174,9 +112,10 @@ public class ArrClientTests
         _httpMessageHandler.SetupResponse(HttpStatusCode.OK);
 
         // Act
-        await _client.DeleteQueueItemAsync(_arrInstance, BuildRecord(42), removeFromClient: true, changeCategory: false, DeleteReason.FailedImport);
+        bool sent = await _client.DeleteQueueItemAsync(_arrInstance, BuildRecord(42), removeFromClient: true, changeCategory: false, DeleteReason.FailedImport);
 
         // Assert
+        sent.ShouldBeTrue();
         var request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
         request.Method.ShouldBe(HttpMethod.Delete);
         request.RequestUri!.AbsolutePath.ShouldBe("/api/v1/queue/42");
@@ -226,7 +165,23 @@ public class ArrClientTests
     [Fact]
     public async Task DeleteQueueItemAsync_DryRunReturnsNull_DoesNotThrow()
     {
-        // Arrange — interceptor short-circuits and returns null; method should still log "removed"
+        // Arrange: interceptor skips the request and returns null
+        _dryRunInterceptor
+            .InterceptAsync<HttpResponseMessage>(Arg.Any<Func<Task<HttpResponseMessage>>>(), Arg.Any<string?>())
+            .Returns((HttpResponseMessage?)null);
+
+        // Act
+        bool sent = await _client.DeleteQueueItemAsync(_arrInstance, BuildRecord(1), removeFromClient: false, changeCategory: false, DeleteReason.Stalled);
+
+        // Assert
+        sent.ShouldBeFalse();
+        _httpMessageHandler.CapturedRequests.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task DeleteQueueItemAsync_DryRun_SaysSoInTheLog()
+    {
+        // Arrange
         _dryRunInterceptor
             .InterceptAsync<HttpResponseMessage>(Arg.Any<Func<Task<HttpResponseMessage>>>(), Arg.Any<string?>())
             .Returns((HttpResponseMessage?)null);
@@ -234,8 +189,13 @@ public class ArrClientTests
         // Act
         await _client.DeleteQueueItemAsync(_arrInstance, BuildRecord(1), removeFromClient: false, changeCategory: false, DeleteReason.Stalled);
 
-        // Assert — no HTTP call was actually made because the interceptor was substituted to return null
-        _httpMessageHandler.CapturedRequests.ShouldBeEmpty();
+        // Assert: the log line marks this as a dry-run removal
+        _logger.Received(1).Log(
+            LogLevel.Information,
+            Arg.Any<EventId>(),
+            Arg.Is<object>(state => state.ToString()!.Contains("[DRY RUN]")),
+            Arg.Any<Exception?>(),
+            Arg.Any<Func<object, Exception?, string>>());
     }
 
     #endregion
@@ -357,7 +317,7 @@ public class ArrClientTests
         status.Status.ShouldBe(ArrCommandState.Completed);
         status.Message.ShouldBe("ok");
         var request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
-        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/command/42");
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v1/command/42");
     }
 
     [Fact]
@@ -405,7 +365,7 @@ public class ArrClientTests
 
         HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
         request.Method.ShouldBe(HttpMethod.Get);
-        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/command");
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v1/command");
         request.Headers.GetValues("x-api-key").ShouldHaveSingleItem().ShouldBe("secret-key");
     }
 
@@ -946,6 +906,80 @@ public class ArrClientTests
 
     #endregion
 
+    #region ForceImport
+
+    [Fact]
+    public void SupportsForceImport_IsFalseUnlessTheClientOptsIn()
+    {
+        _client.SupportsForceImport.ShouldBeFalse();
+    }
+
+    [Fact]
+    public void MapCandidate_MapsNothingUnlessTheClientOptsIn()
+    {
+        _client.MapCandidate(new QueueRecord { DownloadId = "HASH", Title = "item" }, new ManualImportCandidate())
+            .ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task GetManualImportCandidatesAsync_TheArrRefused_Throws()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse(HttpStatusCode.InternalServerError);
+
+        // Act, Assert
+        await Should.ThrowAsync<HttpRequestException>(
+            () => _client.GetManualImportCandidatesAsync(_arrInstance, "HASH"));
+    }
+
+    [Fact]
+    public async Task GetImportedCountAsync_ReadsTheCountTheArrMatched()
+    {
+        // Arrange: the arr counts the rows, so the page itself carries nothing
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(new
+        {
+            page = 1,
+            pageSize = 1,
+            totalRecords = 2,
+            records = Array.Empty<object>(),
+        })));
+
+        // Act
+        int imported = await _client.GetImportedCountAsync(_arrInstance, "A1CF56E76FCD1CC7");
+
+        // Assert
+        imported.ShouldBe(2);
+
+        HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/history");
+        // The download id and the import event are the arr's own filters, so the count is per download.
+        request.RequestUri.Query.ShouldBe("?downloadId=A1CF56E76FCD1CC7&eventType=3&page=1&pageSize=1");
+    }
+
+    [Fact]
+    public async Task GetImportedCountAsync_TheArrRefused_Throws()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse(HttpStatusCode.InternalServerError);
+
+        // Act, Assert
+        await Should.ThrowAsync<HttpRequestException>(
+            () => _client.GetImportedCountAsync(_arrInstance, "HASH"));
+    }
+
+    [Fact]
+    public async Task ForceImportAsync_TheArrRefused_Throws()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse(HttpStatusCode.BadRequest);
+
+        // Act, Assert
+        await Should.ThrowAsync<HttpRequestException>(
+            () => _client.ForceImportAsync(_arrInstance, [new ManualImportFile { Path = "/downloads/item.mkv" }]));
+    }
+
+    #endregion
+
     #region Helpers
 
     private static void SetQueueCleanerConfig(QueueCleanerConfig config)
@@ -955,7 +989,6 @@ public class ArrClientTests
 
     private static QueueRecord BuildRecord(
         long id,
-        long sizeLeft = 0,
         string status = "downloading",
         string trackedStatus = "ok",
         string trackedState = "downloading",
@@ -967,7 +1000,6 @@ public class ArrClientTests
             Title = $"item-{id}",
             DownloadId = id.ToString(),
             Protocol = "torrent",
-            SizeLeft = sizeLeft,
             Status = status,
             TrackedDownloadStatus = trackedStatus,
             TrackedDownloadState = trackedState,
@@ -998,6 +1030,8 @@ public class ArrClientTests
             : base(logger, httpClientFactory, striker, dryRunInterceptor)
         {
         }
+
+        protected override string ApiVersion => "v1";
 
         protected override string GetSystemStatusUrlPath() => "/api/v1/system/status";
 

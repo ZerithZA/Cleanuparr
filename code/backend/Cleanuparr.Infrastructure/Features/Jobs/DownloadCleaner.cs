@@ -2,9 +2,11 @@
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Events.Interfaces;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Infrastructure.Features.DownloadCleaner.Services;
 using Cleanuparr.Infrastructure.Helpers;
@@ -13,7 +15,7 @@ using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Cleanuparr.Persistence.Models.Configuration.General;
-using MassTransit;
+using System.Threading.Channels;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using LogContext = Serilog.Context.LogContext;
@@ -34,9 +36,9 @@ public sealed class DownloadCleaner : GenericHandler
         ILogger<DownloadCleaner> logger,
         DataContext dataContext,
         IMemoryCache cache,
-        IBus messageBus,
+        ChannelWriter<QueueItemRemoveRequest> removalQueue,
         IArrClientFactory arrClientFactory,
-        IArrQueueIterator arrArrQueueIterator,
+        IArrQueueReader arrQueueReader,
         IDownloadServiceFactory downloadServiceFactory,
         IEventPublisher eventPublisher,
         TimeProvider timeProvider,
@@ -45,10 +47,12 @@ public sealed class DownloadCleaner : GenericHandler
         IDeadTorrentService deadTorrentService,
         IOrphanedFilesCleanupService orphanedFilesService,
         IDryRunInterceptor dryRunInterceptor,
+        IForceImportService forceImportService,
         ILazyLibrarianService lazyLibrarianService
     ) : base(
-        logger, dataContext, cache, messageBus,
-        arrClientFactory, arrArrQueueIterator, downloadServiceFactory, eventPublisher, dryRunInterceptor
+        logger, dataContext, cache, removalQueue,
+        arrClientFactory, arrQueueReader, downloadServiceFactory, eventPublisher, dryRunInterceptor,
+        forceImportService
     )
     {
         _timeProvider = timeProvider;
@@ -96,7 +100,7 @@ public sealed class DownloadCleaner : GenericHandler
         List<string> ignoredDownloads = ContextProvider.Get<GeneralConfig>(nameof(GeneralConfig)).IgnoredDownloads;
         ignoredDownloads.AddRange(config.IgnoredDownloads);
 
-        Dictionary<IDownloadService, List<ITorrentItemWrapper>> downloadServiceToDownloadsMap = new();
+        Dictionary<ISeedingCleanupCapable, List<ITorrentItemWrapper>> downloadServiceToDownloadsMap = new();
         List<IDownloadService> loggedInServices = new();
 
         foreach (IDownloadService downloadService in downloadServices)
@@ -109,17 +113,17 @@ public sealed class DownloadCleaner : GenericHandler
                 await downloadService.LoginAsync();
                 loggedInServices.Add(downloadService);
 
-                // seeding-rules cleanup is torrent-specific; Usenet clients have no seeding concept
-                if (downloadService.ClientConfig.Type is not DownloadClientType.Torrent)
+                // Usenet downloads do not seed - there is nothing for the seeding/unlinked/dead-torrent steps to evaluate.
+                if (downloadService is not ISeedingCleanupCapable seedingCapableService)
                 {
                     continue;
                 }
 
-                List<ITorrentItemWrapper> clientDownloads = await downloadService.GetSeedingDownloads();
+                List<ITorrentItemWrapper> clientDownloads = await seedingCapableService.GetSeedingDownloads();
 
                 if (clientDownloads.Count > 0)
                 {
-                    downloadServiceToDownloadsMap[downloadService] = clientDownloads;
+                    downloadServiceToDownloadsMap[seedingCapableService] = clientDownloads;
                 }
             }
             catch (Exception ex)
@@ -143,8 +147,9 @@ public sealed class DownloadCleaner : GenericHandler
             await ProcessArrConfigAsync(ContextProvider.Get<ArrConfig>(nameof(InstanceType.Whisparr)), true);
             await ProcessArrConfigAsync(ContextProvider.Get<ArrConfig>(nameof(InstanceType.Sportarr)), true);
             await ProcessArrConfigAsync(ContextProvider.Get<ArrConfig>(nameof(InstanceType.LazyLibrarian)), true);
+            await ProcessArrConfigAsync(ContextProvider.Get<ArrConfig>(nameof(InstanceType.Chaptarr)), true);
 
-            foreach (KeyValuePair<IDownloadService, List<ITorrentItemWrapper>> pair in downloadServiceToDownloadsMap)
+            foreach (KeyValuePair<ISeedingCleanupCapable, List<ITorrentItemWrapper>> pair in downloadServiceToDownloadsMap)
             {
                 List<ITorrentItemWrapper> filteredDownloads = [];
 
@@ -156,7 +161,7 @@ public sealed class DownloadCleaner : GenericHandler
                         continue;
                     }
 
-                    if (_downloadsProcessedByArrs.Contains(download.Hash))
+                    if (download.IsHeldBy(_downloadsProcessedByArrs))
                     {
                         _logger.LogDebug("skip | download is used by an arr | {name}", download.Name);
                         continue;
@@ -168,20 +173,28 @@ public sealed class DownloadCleaner : GenericHandler
                 downloadServiceToDownloadsMap[pair.Key] = filteredDownloads;
             }
 
-            foreach ((IDownloadService downloadService, List<ITorrentItemWrapper> clientDownloads) in downloadServiceToDownloadsMap)
+            foreach ((ISeedingCleanupCapable downloadService, List<ITorrentItemWrapper> clientDownloads) in downloadServiceToDownloadsMap)
             {
                 using IDisposable _ = LogContext.PushProperty(LogProperties.DownloadClientType, downloadService.ClientConfig.Type.ToString());
                 using IDisposable _2 = LogContext.PushProperty(LogProperties.DownloadClientName, downloadService.ClientConfig.Name);
 
-                await _unlinkedService.ProcessAsync(downloadService, clientDownloads);
-
-                try
+                // aMule cannot move a finished file between categories, so it is not IUnlinkedCapable.
+                if (downloadService is IUnlinkedCapable unlinkedCapableService)
                 {
-                    await _deadTorrentService.ProcessAsync(downloadService, clientDownloads);
+                    await _unlinkedService.ProcessAsync(unlinkedCapableService, clientDownloads);
                 }
-                catch (Exception ex)
+
+                // rTorrent is IUnlinkedCapable but never reports a seeder count, so it is excluded here.
+                if (downloadService is IDeadTorrentCapable deadTorrentCapable)
                 {
-                    _logger.LogError(ex, "Failed to process dead torrents for download client {clientName}", downloadService.ClientConfig.Name);
+                    try
+                    {
+                        await _deadTorrentService.ProcessAsync(deadTorrentCapable, clientDownloads);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Failed to process dead torrents for download client {clientName}", downloadService.ClientConfig.Name);
+                    }
                 }
 
                 await _seedingRulesService.CleanAsync(downloadService, clientDownloads);
@@ -222,19 +235,11 @@ public sealed class DownloadCleaner : GenericHandler
 
         IArrClient arrClient = _arrClientFactory.GetClient(instance.ArrConfig.Type, instance.Version);
 
-        await _arrArrQueueIterator.Iterate(arrClient, instance, items =>
+        List<QueueRecord> queueRecords = await _arrQueueReader.ReadAllAsync(arrClient, instance);
+
+        foreach (QueueRecord record in queueRecords.Where(x => !string.IsNullOrEmpty(x.DownloadId)))
         {
-            List<IGrouping<string, QueueRecord>> groups = items
-                .Where(x => !string.IsNullOrEmpty(x.DownloadId))
-                .GroupBy(x => x.DownloadId)
-                .ToList();
-
-            foreach (QueueRecord record in groups.Select(group => group.First()))
-            {
-                _downloadsProcessedByArrs.Add(record.DownloadId);
-            }
-
-            return Task.CompletedTask;
-        });
+            _downloadsProcessedByArrs.Add(record.DownloadId);
+        }
     }
 }

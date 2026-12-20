@@ -11,12 +11,7 @@ import {
 
 # Download Client
 
-Configure download client connections for torrents. Cleanuparr supports the latest versions of the following download clients:
-- qBittorrent
-- Deluge
-- Transmission
-- µTorrent
-- rTorrent
+Configure download client connections for torrents and Usenet. See [Supported Apps](../../supported-apps#capabilities) for which Cleanuparr features each client supports.
 
 <ElementNavigator />
 
@@ -78,6 +73,7 @@ The complete URL to access your download client's web interface.
 - `http://192.168.1.100:8112` (local network Deluge)
 - `http://transmission.lan:9091` (local Transmission)
 - `http://localhost:8000/RPC2` (rTorrent via XMLRPC)
+- `http://amule:4711` (aMule via amuleapi)
 
 </ConfigSection>
 
@@ -118,6 +114,33 @@ If not set, the internal host URL will be used in notifications.
 
 </ConfigSection>
 
+<ConfigSection
+  title="Flood Tags"
+>
+
+rTorrent only. Flood stores its tags as a comma-separated list in the torrent's label, for example `example,sonarr`. When enabled, Cleanuparr reads the label as that list:
+- Seeding rule, unlinked download and ignored download categories match any single tag.
+- Unlinked downloads add the target tag to the existing tags instead of replacing the label. The **Use Tag** setting is ignored.
+
+**Enable** when Flood manages this rTorrent.
+
+**Leave off** when you use ruTorrent or another tool that sets labels, since they treat the whole label as one value.
+
+</ConfigSection>
+
+<ConfigSection
+  title="aMule"
+>
+
+Requires aMule 3.2.0 or newer with amuleapi. In the `ngosang/amule` Docker image, amuleapi listens on port `4711`.
+
+- **Host**: the amuleapi URL. Set **URL Base Path** only if amuleapi runs with a `BasePath`.
+- **Password**: the amuleapi admin password. The guest password is rejected.
+- **Categories**: a finished file belongs to the category whose save path is the folder it sits in.
+- **Hashes**: the *arrs reach aMule through a qBittorrent-emulating bridge such as aMulerr, aMuTorrent or Mularr. Cleanuparr matches the download ids of all three.
+
+</ConfigSection>
+
 </div>
 
 <div className={styles.section}>
@@ -139,6 +162,31 @@ Username for download client authentication if required.
 >
 
 Password for download client authentication.
+
+</ConfigSection>
+
+<ConfigSection
+  title="API Key"
+>
+
+API key for download client authentication, for clients that use one instead of a username/password. Required for SABnzbd; found under SABnzbd's own Config &gt; General page.
+
+qBittorrent 5.2+ also supports API key auth: generate one under Options &gt; WebUI. Use either the API key or a username/password, not both.
+
+</ConfigSection>
+
+<ConfigSection
+  title="HTTP Authentication"
+>
+
+Credentials for a reverse proxy in front of the download client.
+Pick **Basic** or **Digest** to match the proxy's challenge.
+
+- **qBittorrent, Deluge, SABnzbd**: Username and Password log into the client itself, so the proxy gets its own **HTTP Auth Username** and **HTTP Auth Password** fields.
+- **rTorrent, Transmission, uTorrent**: Username and Password already go out as HTTP authentication, so you only pick Basic or Digest.
+- **aMule**: not supported. amuleapi puts its own token in the `Authorization` header on every call.
+
+qBittorrent sends its API key in the `Authorization` header, which HTTP authentication also needs. Behind an HTTP auth proxy, use qBittorrent's username and password instead.
 
 </ConfigSection>
 

@@ -97,6 +97,15 @@ export class TransmissionDriver implements TorrentClientDriver {
     });
   }
 
+  /** Adds a magnet unpaused, so Transmission keeps fetching its metadata. */
+  async addMagnet({ magnetUri, savePath }: { magnetUri: string; savePath: string }): Promise<void> {
+    await this.call('torrent-add', {
+      filename: magnetUri,
+      'download-dir': savePath,
+      paused: false,
+    });
+  }
+
   /** Returns the torrent's labels (Transmission's tag equivalent). */
   async getTorrentLabels(infoHash: string): Promise<string[]> {
     const args = await this.call('torrent-get', { ids: [infoHash], fields: ['hashString', 'labels'] });
@@ -109,6 +118,31 @@ export class TransmissionDriver implements TorrentClientDriver {
     const args = await this.call('torrent-get', { ids: [infoHash], fields: ['hashString', 'downloadDir'] });
     const t = (args.torrents ?? [])[0];
     return t?.downloadDir as string | undefined;
+  }
+
+  /**
+   * Transmission's local-error state.
+   * `error` is 0 none, 1 tracker warning, 2 tracker error, 3 local error.
+   */
+  async getError(infoHash: string): Promise<{ error: number; errorString: string }> {
+    const args = await this.call('torrent-get', { ids: [infoHash], fields: ['hashString', 'error', 'errorString'] });
+    const t = (args.torrents ?? [])[0];
+    return { error: Number(t?.error ?? 0), errorString: String(t?.errorString ?? '') };
+  }
+
+  /**
+   * Re-checks the torrent's data against its pieces.
+   * With the data gone this sets `error` to 3, which is how a spec reaches the errored state.
+   */
+  async verifyTorrent(infoHash: string): Promise<void> {
+    await this.call('torrent-verify', { ids: [infoHash] });
+  }
+
+  /** Transmission reports status 0 (TR_STATUS_STOPPED) for a stopped torrent. */
+  async isStopped(infoHash: string): Promise<boolean> {
+    const args = await this.call('torrent-get', { ids: [infoHash], fields: ['hashString', 'status'] });
+    const t = (args.torrents ?? [])[0];
+    return t?.status === 0;
   }
 
   async deleteTorrent(infoHash: string): Promise<void> {
@@ -130,5 +164,13 @@ export class TransmissionDriver implements TorrentClientDriver {
   async listTorrents(): Promise<Array<{ hash: string; name: string }>> {
     const args = await this.call('torrent-get', { fields: ['hashString', 'name'] });
     return (args.torrents ?? []).map((t: { hashString: string; name: string }) => ({ hash: t.hashString, name: t.name }));
+  }
+
+  /** Maps fileStats.wanted to 0/1 like the other drivers. */
+  async getFilePriorities(infoHash: string): Promise<number[]> {
+    const args = await this.call('torrent-get', { ids: [infoHash], fields: ['hashString', 'fileStats'] });
+    const t = (args.torrents ?? [])[0];
+    const stats: Array<{ wanted: boolean }> = t?.fileStats ?? [];
+    return stats.map((f) => (f.wanted ? 1 : 0));
   }
 }

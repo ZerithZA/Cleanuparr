@@ -32,17 +32,17 @@ public sealed record AiImportConfig
     {
         if (ConfidenceThreshold is < 50 or > 100)
         {
-            throw new ValidationException("AI import confidence threshold must be between 50 and 100");
+            throw new CustomValidationException("AI import confidence threshold must be between 50 and 100");
         }
 
         if (TimeoutSeconds is < 3 or > 30)
         {
-            throw new ValidationException("AI import timeout seconds must be between 3 and 30");
+            throw new CustomValidationException("AI import timeout seconds must be between 3 and 30");
         }
 
         if (string.IsNullOrWhiteSpace(TargetMessagePrefix?.Trim()))
         {
-            throw new ValidationException("AI import target message prefix cannot be empty");
+            throw new CustomValidationException("AI import target message prefix cannot be empty");
         }
     }
 }

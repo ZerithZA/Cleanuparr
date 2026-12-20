@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Text;
 using Cleanuparr.Domain.Entities.Arr;
+using Cleanuparr.Domain.Entities.Arr.History;
+using Cleanuparr.Domain.Entities.Arr.ManualImport;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Entities.Radarr;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
@@ -13,7 +15,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.Arr;
 
-public class RadarrClient : ArrClient, IRadarrClient
+public class RadarrClient : ArrClient, IRadarrClient, IUpgradeDetectionCapable
 {
     public RadarrClient(
         ILogger<ArrClient> logger,
@@ -23,25 +25,40 @@ public class RadarrClient : ArrClient, IRadarrClient
     ) : base(logger, httpClientFactory, striker, dryRunInterceptor)
     {
     }
-    
+
+    /// <inheritdoc/>
+    public bool? IsUpgrade(IReadOnlyList<QueueRecord> records)
+    {
+        int withFile = records.Count(record => record.Movie?.MovieFileId > 0);
+
+        if (records.Count == 0 || (withFile > 0 && withFile < records.Count))
+        {
+            return null;
+        }
+
+        return withFile == records.Count;
+    }
+
+    protected override string ApiVersion => "v3";
+
     protected override string GetSystemStatusUrlPath()
     {
-        return "/api/v3/system/status";
+        return $"/api/{ApiVersion}/system/status";
     }
 
     protected override string GetQueueUrlPath()
     {
-        return "/api/v3/queue";
+        return $"/api/{ApiVersion}/queue";
     }
 
     protected override string GetQueueUrlQuery(int page)
     {
-        return $"page={page}&pageSize=200&includeUnknownMovieItems=true&includeMovie=true";
+        return $"page={page}&pageSize={QueuePageSize}&includeUnknownMovieItems=true&includeMovie=true";
     }
 
     protected override string GetQueueDeleteUrlPath(long recordId)
     {
-        return $"/api/v3/queue/{recordId}";
+        return $"/api/{ApiVersion}/queue/{recordId}";
     }
 
     public override async Task<List<long>> SearchItemsAsync(ArrInstance arrInstance, HashSet<SearchItem>? items)
@@ -54,7 +71,7 @@ public class RadarrClient : ArrClient, IRadarrClient
         List<long> ids = items.Select(item => item.Id).ToList();
 
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/command";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}{CommandUrlPath}";
 
         RadarrCommand command = new()
         {
@@ -74,7 +91,7 @@ public class RadarrClient : ArrClient, IRadarrClient
 
         try
         {
-            HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
+            using HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
 
             if (response is null)
             {
@@ -82,20 +99,28 @@ public class RadarrClient : ArrClient, IRadarrClient
             }
 
             long? commandId = await ReadCommandIdAsync(response);
-            response.Dispose();
 
-            _logger.LogInformation("{log}", GetSearchLog(arrInstance.Url, command, true, logContext));
+            _logger.LogInformation("{Log}", GetSearchLog(arrInstance.Url, command, true, logContext));
 
             return commandId.HasValue ? [commandId.Value] : [];
         }
         catch
         {
-            _logger.LogError("{log}", GetSearchLog(arrInstance.Url, command, false, logContext));
+            _logger.LogError("{Log}", GetSearchLog(arrInstance.Url, command, false, logContext));
             throw;
         }
     }
 
     public override bool HasContentId(QueueRecord record) => record.MovieId is not 0;
+
+    /// <inheritdoc/>
+    public override bool SupportsForceImport => true;
+
+    /// <inheritdoc/>
+    public override ManualImportFile? MapCandidate(QueueRecord record, ManualImportCandidate candidate) =>
+        candidate.ResolvedMovieId is { } movieId && movieId == record.MovieId
+            ? ManualImportFile.FromMovieCandidate(candidate, movieId)
+            : null;
 
     private static string GetSearchLog(Uri instanceUrl, RadarrCommand command, bool success, string? logContext)
     {
@@ -138,7 +163,7 @@ public class RadarrClient : ArrClient, IRadarrClient
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/movie";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/movie";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);
@@ -159,7 +184,7 @@ public class RadarrClient : ArrClient, IRadarrClient
     public override async Task<List<Tag>> GetAllTagsAsync(ArrInstance arrInstance)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/tag";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/tag";
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);
         
@@ -172,7 +197,7 @@ public class RadarrClient : ArrClient, IRadarrClient
     public async Task<List<ArrQualityProfile>> GetQualityProfilesAsync(ArrInstance arrInstance)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/qualityprofile";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/qualityprofile";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);
@@ -191,7 +216,7 @@ public class RadarrClient : ArrClient, IRadarrClient
         foreach (long[] batch in movieFileIds.Chunk(100))
         {
             UriBuilder uriBuilder = new(arrInstance.Url);
-            uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/moviefile";
+            uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/moviefile";
             uriBuilder.Query = string.Join('&', batch.Select(id => $"movieFileIds={id}"));
 
             using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
@@ -211,10 +236,29 @@ public class RadarrClient : ArrClient, IRadarrClient
         return scores;
     }
 
+    /// <inheritdoc/>
+    public async Task<HashSet<long>> GetRecentlyGrabbedMovieIdsAsync(ArrInstance arrInstance, DateTimeOffset since, CancellationToken cancellationToken = default)
+    {
+        List<ArrHistoryRecord> records = await GetGrabHistorySinceAsync(arrInstance, since, string.Empty, cancellationToken);
+
+        return records
+            .Where(record => record.MovieId > 0)
+            .Select(record => record.MovieId)
+            .ToHashSet();
+    }
+
+    /// <inheritdoc/>
+    public async Task<List<SearchableMovie>> GetMissingMoviesAsync(ArrInstance arrInstance, bool monitored, CancellationToken cancellationToken = default) =>
+        await GetAllWantedAsync<SearchableMovie>(arrInstance, "missing", monitored, cancellationToken);
+
+    /// <inheritdoc/>
+    public async Task<List<SearchableMovie>> GetCutoffUnmetMoviesAsync(ArrInstance arrInstance, bool monitored, CancellationToken cancellationToken = default) =>
+        await GetAllWantedAsync<SearchableMovie>(arrInstance, "cutoff", monitored, cancellationToken);
+
     private async Task<Movie?> GetMovie(ArrInstance arrInstance, long movieId)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/movie/{movieId}";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/movie/{movieId}";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);

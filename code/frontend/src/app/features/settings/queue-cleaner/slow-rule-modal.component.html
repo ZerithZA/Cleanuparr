@@ -1,14 +1,14 @@
 <app-modal [title]="rule() ? 'Edit Slow Rule' : 'Add Slow Rule'" [(visible)]="visible" size="lg">
   <div class="form-grid">
     <app-input label="Name" placeholder="My Slow Rule" [formField]="form.name"
-      [error]="form.name().errors()[0]?.message"
+      [error]="form.name().touched() ? form.name().errors()[0]?.message : undefined"
       helpKey="queue-cleaner:slowRule.name" />
     <app-toggle label="Enabled" [formField]="form.enabled"
       hint="Enable this rule"
       helpKey="queue-cleaner:slowRule.enabled" />
     <app-number-input label="Max Strikes" [formField]="form.maxStrikes"
       hint="Number of strikes before action is taken"
-      [error]="form.maxStrikes().errors()[0]?.message"
+      [error]="form.maxStrikes().touched() ? form.maxStrikes().errors()[0]?.message : undefined"
       helpKey="queue-cleaner:slowRule.maxStrikes" />
     <app-size-input label="Min Speed" [units]="speedUnits" [formField]="form.minSpeed"
       placeholder="e.g. 100"
@@ -20,12 +20,15 @@
     <app-select label="Privacy Type" [options]="privacyTypeOptions" [formField]="form.privacyType"
       hint="Which torrent types this rule applies to"
       helpKey="queue-cleaner:slowRule.privacyType" />
+    <app-select label="Applies to" [options]="contentTypeOptions" [formField]="form.contentType"
+      hint="Upgrade detection works for Sonarr, Radarr and Whisparr only; other apps only match All rules"
+      helpKey="queue-cleaner:slowRule.contentType" featureId="queue-rule-content-type" />
     <app-number-input label="Min Completion %" [formField]="form.minCompletion" suffix="%"
       hint="Apply the rule once completion percentage exceeds this value (0 still includes exactly 0%)"
       helpKey="queue-cleaner:slowRule.completionRange" />
     <app-number-input label="Max Completion %" [formField]="form.maxCompletion" suffix="%"
       hint="Apply the rule up to and including this completion percentage"
-      [error]="form.maxCompletion().errors()[0]?.message"
+      [error]="completionError()"
       helpKey="queue-cleaner:slowRule.completionRange" />
     <app-size-input label="Ignore Above Size" [units]="sizeUnitsLarge" [formField]="form.ignoreAboveSize"
       placeholder="e.g. 25"
@@ -48,7 +51,7 @@
   </div>
   <div modal-footer>
     <app-button variant="secondary" (clicked)="visible.set(false)">Cancel</app-button>
-    <app-button variant="primary" [loading]="saving()" [disabled]="form().invalid()" (clicked)="save()">
+    <app-button variant="primary" [loading]="saving()" (clicked)="save()">
       {{ rule() ? 'Update' : 'Create' }}
     </app-button>
   </div>

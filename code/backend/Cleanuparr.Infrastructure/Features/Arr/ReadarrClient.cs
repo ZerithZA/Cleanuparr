@@ -23,24 +23,26 @@ public class ReadarrClient : ArrClient, IReadarrClient
     {
     }
     
+    protected override string ApiVersion => "v1";
+
     protected override string GetSystemStatusUrlPath()
     {
-        return "/api/v1/system/status";
+        return $"/api/{ApiVersion}/system/status";
     }
 
     protected override string GetQueueUrlPath()
     {
-        return "/api/v1/queue";
+        return $"/api/{ApiVersion}/queue";
     }
 
     protected override string GetQueueUrlQuery(int page)
     {
-        return $"page={page}&pageSize=200&includeUnknownAuthorItems=true&includeAuthor=true&includeBook=true";
+        return $"page={page}&pageSize={QueuePageSize}&includeUnknownAuthorItems=true&includeAuthor=true&includeBook=true";
     }
 
     protected override string GetQueueDeleteUrlPath(long recordId)
     {
-        return $"/api/v1/queue/{recordId}";
+        return $"/api/{ApiVersion}/queue/{recordId}";
     }
 
     public override async Task<List<long>> SearchItemsAsync(ArrInstance arrInstance, HashSet<SearchItem>? items)
@@ -51,16 +53,16 @@ public class ReadarrClient : ArrClient, IReadarrClient
         }
 
         List<long> ids = items.Select(item => item.Id).ToList();
-        
+
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v1/command";
-        
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}{CommandUrlPath}";
+
         ReadarrCommand command = new()
         {
             Name = "BookSearch",
             BookIds = ids,
         };
-        
+
         using HttpRequestMessage request = new(HttpMethod.Post, uriBuilder.Uri);
         request.Content = new StringContent(
             JsonSerializer.Serialize(command, CleanuparrJsonOptions.Outbound),
@@ -73,18 +75,24 @@ public class ReadarrClient : ArrClient, IReadarrClient
 
         try
         {
-            HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
-            response?.Dispose();
-            
-            _logger.LogInformation("{log}", GetSearchLog(arrInstance.Url, command, true, logContext));
+            using HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
+
+            long? commandId = null;
+
+            if (response is not null)
+            {
+                commandId = await ReadCommandIdAsync(response);
+            }
+
+            _logger.LogInformation("{Log}", GetSearchLog(arrInstance.Url, command, true, logContext));
+
+            return commandId.HasValue ? [commandId.Value] : [];
         }
         catch
         {
-            _logger.LogError("{log}", GetSearchLog(arrInstance.Url, command, false, logContext));
+            _logger.LogError("{Log}", GetSearchLog(arrInstance.Url, command, false, logContext));
             throw;
         }
-
-        return [];
     }
 
     public override bool HasContentId(QueueRecord record) => record.AuthorId is not 0 && record.BookId is not 0;
@@ -128,7 +136,7 @@ public class ReadarrClient : ArrClient, IReadarrClient
     private async Task<Book?> GetBookAsync(ArrInstance arrInstance, long bookId)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v1/book/{bookId}";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/book/{bookId}";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);

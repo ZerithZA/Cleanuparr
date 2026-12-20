@@ -1,14 +1,13 @@
 import { Component, ChangeDetectionStrategy, inject, signal, computed, effect, untracked } from '@angular/core';
-import { rxResource } from '@angular/core/rxjs-interop';
 import { form, required, FormField } from '@angular/forms/signals';
 import { PageHeaderComponent } from '@layout/page-header/page-header.component';
 import { CardComponent, ButtonComponent, InputComponent, ToggleComponent, EmptyStateComponent, LoadingStateComponent } from '@ui';
 import { BlacklistSyncApi } from '@core/api/blacklist-sync.api';
-import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { BlacklistSyncConfig } from '@shared/models/blacklist-sync-config.model';
 import { HasPendingChanges } from '@core/guards/pending-changes.guard';
-import { DeferredLoader } from '@shared/utils/loading.util';
+import { createSettingsResource, saveSettings } from '@shared/utils/settings-resource.util';
+import { createDirtyTracker } from '@shared/utils/dirty-tracker.util';
 
 interface BlacklistSyncFormModel {
   enabled: boolean;
@@ -27,19 +26,21 @@ export class BlacklistSyncComponent implements HasPendingChanges {
   private readonly api = inject(BlacklistSyncApi);
   private readonly toast = inject(ToastService);
 
-  private readonly savedSnapshot = signal('');
+  private readonly model = signal<BlacklistSyncFormModel>({ enabled: false, blacklistPath: '' });
 
-  private readonly configResource = rxResource({
-    stream: () => this.api.getConfig(),
+  private readonly settings = createSettingsResource({
+    load: () => this.api.getConfig(),
+    errorMessage: 'Failed to load blacklist sync settings',
   });
+  private readonly configResource = this.settings.resource;
 
-  readonly loader = new DeferredLoader();
-  readonly loadError = computed(() => !!this.configResource.error());
+  readonly loader = this.settings.loader;
+  readonly loadError = this.settings.loadError;
   readonly saving = signal(false);
   readonly saved = signal(false);
 
-  private readonly model = signal<BlacklistSyncFormModel>({ enabled: false, blacklistPath: '' });
-  private configId = '';
+  private readonly dirtyTracker = createDirtyTracker(this.model);
+  readonly dirty = this.dirtyTracker.dirty;
 
   readonly bsForm = form(this.model, (p) => {
     required(p.blacklistPath, {
@@ -57,63 +58,32 @@ export class BlacklistSyncComponent implements HasPendingChanges {
         return;
       }
       untracked(() => {
-        this.configId = config.id;
         this.model.set({ enabled: config.enabled, blacklistPath: config.blacklistPath ?? '' });
-        this.savedSnapshot.set(this.buildSnapshot());
+        this.dirtyTracker.markSaved();
       });
-    });
-
-    effect(() => {
-      if (this.configResource.error()) {
-        this.toast.error('Failed to load blacklist sync settings');
-      }
-    });
-
-    effect(() => {
-      if (this.configResource.isLoading()) {
-        this.loader.start();
-      } else {
-        this.loader.stop();
-      }
     });
   }
 
   retry(): void {
-    this.configResource.reload();
+    this.settings.retry();
   }
 
   save(): void {
     const m = this.model();
     const config: BlacklistSyncConfig = {
-      id: this.configId,
       enabled: m.enabled,
       blacklistPath: m.blacklistPath || undefined,
     };
 
-    this.saving.set(true);
-    this.api.updateConfig(config).subscribe({
-      next: () => {
-        this.toast.success('Blacklist sync settings saved');
-        this.saving.set(false);
-        this.saved.set(true);
-        setTimeout(() => this.saved.set(false), 1500);
-        this.savedSnapshot.set(this.buildSnapshot());
-      },
-      error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400 ? err.message : 'Failed to save blacklist sync settings');
-        this.saving.set(false);
-      },
+    saveSettings({
+      request: this.api.updateConfig(config),
+      toast: this.toast,
+      saving: this.saving,
+      saved: this.saved,
+      successMessage: 'Blacklist sync settings saved',
+      onSaved: () => this.dirtyTracker.markSaved(m),
     });
   }
-
-  private buildSnapshot(): string {
-    return JSON.stringify(this.model());
-  }
-
-  readonly dirty = computed(() => {
-    const saved = this.savedSnapshot();
-    return saved !== '' && saved !== this.buildSnapshot();
-  });
 
   hasPendingChanges(): boolean {
     return this.dirty();

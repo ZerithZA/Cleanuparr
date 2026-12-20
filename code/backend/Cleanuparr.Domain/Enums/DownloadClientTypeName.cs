@@ -7,5 +7,11 @@ public enum DownloadClientTypeName
     Transmission,
     uTorrent,
     rTorrent,
-    SABnzbd,
+    Sabnzbd,
+    Amule,
+
+    /// <summary>
+    /// Text this build does not know.
+    /// </summary>
+    Unknown = EnumSentinel.UnknownValue,
 }

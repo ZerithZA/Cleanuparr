@@ -4,6 +4,8 @@ import {
   NtfyAuthenticationType,
   NtfyPriority,
   PushoverPriority,
+  WebhookMethod,
+  EmailEncryption,
 } from './enums';
 
 export interface NotificationEventFlags {
@@ -12,9 +14,15 @@ export interface NotificationEventFlags {
   onSlowStrike: boolean;
   onQueueItemDeleted: boolean;
   onDownloadCleaned: boolean;
+  onDownloadStopped: boolean;
   onCategoryChanged: boolean;
   onSearchTriggered: boolean;
   onSearchItemGrabbed: boolean;
+  onForceImported: boolean;
+  onErroredStrike: boolean;
+  onSeekerCycleCompleted: boolean;
+  onOrphanedFileMoved: boolean;
+  onOrphanedFilePurged: boolean;
 }
 
 export interface NotificationProviderDto {
@@ -22,6 +30,7 @@ export interface NotificationProviderDto {
   name: string;
   type: NotificationProviderType;
   isEnabled: boolean;
+  includeImages: boolean;
   events: NotificationEventFlags;
   configuration: unknown;
 }
@@ -40,6 +49,7 @@ export interface AppriseCliStatus {
 interface CreateProviderRequestBase extends NotificationEventFlags {
   name: string;
   isEnabled: boolean;
+  includeImages?: boolean;
 }
 
 export interface CreateNotifiarrProviderRequest extends CreateProviderRequestBase {
@@ -96,11 +106,28 @@ export interface CreateGotifyProviderRequest extends CreateProviderRequestBase {
   priority: number;
 }
 
+export interface CreateWebhookProviderRequest extends CreateProviderRequestBase {
+  url: string;
+  method: WebhookMethod;
+  headers: string[];
+}
+
+export interface CreateEmailProviderRequest extends CreateProviderRequestBase {
+  host: string;
+  port: number;
+  encryption: EmailEncryption;
+  username: string;
+  password: string;
+  from: string;
+  to: string[];
+}
+
 // Test request types (minimal, no event flags needed)
 
 export interface TestNotifiarrRequest {
   apiKey: string;
   channelId: string;
+  includeImages?: boolean;
   providerId?: string;
 }
 
@@ -110,6 +137,7 @@ export interface TestAppriseRequest {
   key?: string;
   tags?: string;
   serviceUrls?: string;
+  includeImages?: boolean;
   providerId?: string;
 }
 
@@ -130,6 +158,7 @@ export interface TestTelegramRequest {
   chatId: string;
   topicId?: string;
   sendSilently: boolean;
+  includeImages?: boolean;
   providerId?: string;
 }
 
@@ -137,6 +166,7 @@ export interface TestDiscordRequest {
   webhookUrl: string;
   username?: string;
   avatarUrl?: string;
+  includeImages?: boolean;
   providerId?: string;
 }
 
@@ -156,6 +186,26 @@ export interface TestGotifyRequest {
   serverUrl: string;
   applicationToken: string;
   priority: number;
+  providerId?: string;
+}
+
+export interface TestWebhookRequest {
+  url: string;
+  method: WebhookMethod;
+  headers: string[];
+  includeImages?: boolean;
+  providerId?: string;
+}
+
+export interface TestEmailRequest {
+  host: string;
+  port: number;
+  encryption: EmailEncryption;
+  username: string;
+  password: string;
+  from: string;
+  to: string[];
+  includeImages?: boolean;
   providerId?: string;
 }
 

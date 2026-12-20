@@ -5,10 +5,12 @@ import { ButtonComponent, InputComponent, SpinnerComponent, EmptyStateComponent 
 import { AuthService } from '@core/auth/auth.service';
 import { ToastService } from '@core/services/toast.service';
 import { pollPlexPin } from '@shared/utils/plex-pin-poller';
+import { ROUTES } from '@shared/routes';
 import { NgIconComponent, provideIcons } from '@ng-icons/core';
 import { tablerCheck, tablerCopy, tablerShieldLock } from '@ng-icons/tabler-icons';
 import { QRCodeComponent } from 'angularx-qrcode';
 import { forkJoin, timer } from 'rxjs';
+import { copyToClipboard } from '@shared/utils/clipboard.util';
 
 @Component({
   selector: 'app-setup',
@@ -48,7 +50,6 @@ export class SetupComponent {
   // Step 3 - Plex
   plexLinking = signal(false);
   plexLinked = signal(false);
-  plexUsername = signal('');
   plexPinId = signal(0);
 
   // Auto-focus refs
@@ -98,7 +99,7 @@ export class SetupComponent {
     forkJoin([this.auth.retryConnection(), timer(500)]).subscribe(() => {
       this.retrying.set(false);
       if (this.auth.isSetupComplete()) {
-        this.router.navigate(['/auth/login']);
+        this.router.navigate([ROUTES.login]);
       }
     });
   }
@@ -167,8 +168,10 @@ export class SetupComponent {
 
   copyRecoveryCodes(): void {
     const text = this.recoveryCodes().join('\n');
-    navigator.clipboard.writeText(text);
-    this.toast.success('Recovery codes copied to clipboard');
+    copyToClipboard(text).then(
+      () => this.toast.success('Recovery codes copied to clipboard'),
+      () => this.toast.error('Failed to copy recovery codes'),
+    );
   }
 
   downloadRecoveryCodes(): void {
@@ -217,7 +220,7 @@ export class SetupComponent {
       },
       onError: (error) => {
         this.plexLinking.set(false);
-        this.error.set((error as { message?: string })?.message || 'Plex linking failed');
+        this.error.set(error.message);
       },
       onTimeout: () => {
         this.plexLinking.set(false);
@@ -233,7 +236,7 @@ export class SetupComponent {
 
     this.auth.completeSetup().subscribe({
       next: () => {
-        this.router.navigate(['/auth/login']);
+        this.router.navigate([ROUTES.login]);
       },
       error: (err) => {
         this.error.set(err.message || 'Failed to complete setup');

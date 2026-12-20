@@ -2,14 +2,17 @@ vi.mock('@unovis/angular', async () => (await import('../../../testing/unovis.st
 
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { EventsApi } from '@core/api/events.api';
+import { ToastService } from '@core/services/toast.service';
 import { AppEvent, EventFilter, EventTypeTimelineResponse } from '@core/models/event.models';
 import { PaginatedResult } from '@core/models/pagination.model';
+import { PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { EventsComponent } from './events.component';
 import { IntersectionObserverStub } from '../../../testing/intersection-observer.stub';
 
-const PAGE_SIZE_KEY = 'cleanuparr-page-size-events';
+const PAGE_SIZE_KEY = PAGE_SIZE_STORAGE_KEYS.events;
 
 const EMPTY_TIMELINE: EventTypeTimelineResponse = { types: [], buckets: [] };
 
@@ -43,6 +46,8 @@ const EVENTS: AppEvent[] = [
 interface Harness {
   fixture: ComponentFixture<EventsComponent>;
   filters: EventFilter[];
+  toastError: ReturnType<typeof vi.fn>;
+  toastSuccess: ReturnType<typeof vi.fn>;
 }
 
 describe('EventsComponent', () => {
@@ -50,10 +55,18 @@ describe('EventsComponent', () => {
     vi.unstubAllGlobals();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    delete (navigator as { clipboard?: Clipboard }).clipboard;
     localStorage.clear();
   });
 
-  function setup(options: { storedPageSize?: string; totalCount?: number } = {}): Harness {
+  function stubClipboard(writeText: () => Promise<void>): void {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+  }
+
+  function setup(options: { storedPageSize?: string; totalCount?: number; eventsLoadFails?: boolean; severitiesLoadFails?: boolean; typesLoadFails?: boolean; events?: AppEvent[] } = {}): Harness {
     localStorage.clear();
     if (options.storedPageSize !== undefined) {
       localStorage.setItem(PAGE_SIZE_KEY, options.storedPageSize);
@@ -62,6 +75,8 @@ describe('EventsComponent', () => {
     vi.stubGlobal('matchMedia', () => ({ matches: false }));
 
     const filters: EventFilter[] = [];
+    const toastErrorSpy = vi.fn();
+    const toastSuccessSpy = vi.fn();
 
     TestBed.configureTestingModule({
       providers: [
@@ -71,25 +86,32 @@ describe('EventsComponent', () => {
           useValue: {
             getEvents: (filter: EventFilter) => {
               filters.push(filter);
+              if (options.eventsLoadFails) {
+                return throwError(() => new ApiError('failed to fetch events'));
+              }
               return of({
-                items: EVENTS,
+                items: options.events ?? EVENTS,
                 page: filter.page ?? 1,
                 pageSize: filter.pageSize ?? 50,
-                totalCount: options.totalCount ?? EVENTS.length,
+                totalCount: options.totalCount ?? (options.events ?? EVENTS).length,
                 totalPages: 1,
               } as PaginatedResult<AppEvent>);
             },
-            getSeverities: () => of(['Information', 'Warning', 'Error']),
-            getEventTypes: () => of(['StalledStrike', 'QueueItemDeleted']),
+            getSeverities: () => (options.severitiesLoadFails ? throwError(() => new ApiError('severities error')) : of(['Information', 'Warning', 'Error'])),
+            getEventTypes: () => (options.typesLoadFails ? throwError(() => new ApiError('types error')) : of(['StalledStrike', 'QueueItemDeleted'])),
             getEventTypeTimeline: () => of(EMPTY_TIMELINE),
           },
+        },
+        {
+          provide: ToastService,
+          useValue: { error: toastErrorSpy, success: toastSuccessSpy },
         },
       ],
     });
 
     const fixture = TestBed.createComponent(EventsComponent);
     fixture.detectChanges();
-    return { fixture, filters };
+    return { fixture, filters, toastError: toastErrorSpy, toastSuccess: toastSuccessSpy };
   }
 
   function lastFilter(filters: EventFilter[]): EventFilter {
@@ -115,8 +137,8 @@ describe('EventsComponent', () => {
       severity: 'Error',
       eventType: 'QueueItemDeleted',
       search: 'stalled',
-      fromDate: '2026-07-01T00:00',
-      toDate: '2026-07-31T00:00',
+      fromDate: new Date(2026, 6, 1, 0, 0).toISOString(),
+      toDate: new Date(2026, 6, 31, 0, 0).toISOString(),
     });
 
     component.selectedSeverity.set('');
@@ -127,6 +149,68 @@ describe('EventsComponent', () => {
     fixture.detectChanges();
 
     expect(lastFilter(filters)).toEqual({ page: 1, pageSize: 50 });
+  });
+
+  it('turns a preset time range into a UTC from date and clears it for any time', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Date.UTC(2026, 6, 31, 12, 0)));
+    try {
+      const { fixture, filters } = setup();
+      const component = fixture.componentInstance;
+
+      component.timeRange.set('24');
+      component.onTimeRangeChange();
+      fixture.detectChanges();
+
+      expect(lastFilter(filters).fromDate).toBe('2026-07-30T12:00:00.000Z');
+      expect(lastFilter(filters).toDate).toBeUndefined();
+      expect(fixture.nativeElement.querySelector('input[type="datetime-local"]')).toBeNull();
+
+      component.timeRange.set('');
+      component.onTimeRangeChange();
+      fixture.detectChanges();
+
+      expect(lastFilter(filters)).toEqual({ page: 1, pageSize: 50 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('moves a preset window forward when the page polls', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(Date.UTC(2026, 6, 31, 12, 0)));
+    try {
+      const { fixture, filters } = setup();
+      const component = fixture.componentInstance;
+
+      component.timeRange.set('24');
+      component.onTimeRangeChange();
+      fixture.detectChanges();
+      component.refresh();
+      vi.setSystemTime(new Date(Date.UTC(2026, 6, 31, 13, 0)));
+      component.refresh();
+      fixture.detectChanges();
+
+      expect(lastFilter(filters).fromDate).toBe('2026-07-30T13:00:00.000Z');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the date inputs only for a custom range and keeps typed dates', () => {
+    const { fixture } = setup();
+    const component = fixture.componentInstance;
+    const dateInputs = (): number => fixture.nativeElement.querySelectorAll('input[type="datetime-local"]').length;
+
+    expect(dateInputs()).toBe(0);
+
+    component.fromDate.set('2026-07-01T00:00');
+    component.timeRange.set('custom');
+    component.onTimeRangeChange();
+    fixture.detectChanges();
+
+    expect(dateInputs()).toBe(2);
+    expect(component.fromDate()).toBe('2026-07-01T00:00');
   });
 
   it('returns to the first page when a filter changes after paging', () => {
@@ -224,6 +308,16 @@ describe('EventsComponent', () => {
     expect(component.eventDetails(EVENTS[0])).toBe(details);
 
     expect(component.eventDetails(EVENTS[1])).toEqual([]);
+    const orphaned = appEvent({
+      id: 'event-4',
+      eventType: 'OrphanedFileMoved',
+      orphanedSourcePath: '/downloads/leftover',
+      orphanedDestinationPath: '/downloads/orphaned/leftover',
+    });
+    expect(component.eventDetails(orphaned)).toEqual([
+      { label: 'Source', value: '/downloads/leftover' },
+      { label: 'Destination', value: '/downloads/orphaned/leftover' },
+    ]);
     expect(component.isExpandable(EVENTS[0])).toBe(true);
     expect(component.isExpandable(EVENTS[1])).toBe(false);
     expect(component.isExpandable(appEvent({ id: 'event-3', instanceType: 'Sonarr' }))).toBe(true);
@@ -291,5 +385,143 @@ describe('EventsComponent', () => {
     vi.advanceTimersByTime(30_000);
 
     expect(filters.length).toBe(afterInit + 1);
+  });
+
+  it('toasts the error message when loading events fails', () => {
+    const { fixture, toastError } = setup({ eventsLoadFails: true });
+
+    expect(toastError).toHaveBeenCalledWith('Failed to load events: failed to fetch events');
+    expect(fixture.nativeElement).toBeDefined();
+  });
+
+  it('renders without throwing when events load fails and exposes empty array', () => {
+    const { fixture } = setup({ eventsLoadFails: true });
+    const component = fixture.componentInstance;
+
+    expect(component.events()).toEqual([]);
+    expect(component.totalRecords()).toBe(0);
+    expect(fixture.nativeElement).toBeDefined();
+  });
+
+  it('renders without throwing when severity options load fails and shows all severities entry', () => {
+    const { fixture } = setup({ severitiesLoadFails: true });
+
+    expect(fixture.componentInstance.severityOptions()).toEqual([{ label: 'All Severities', value: '' }]);
+  });
+
+  it('renders without throwing when event type options load fails and shows all types entry', () => {
+    const { fixture } = setup({ typesLoadFails: true });
+
+    expect(fixture.componentInstance.typeOptions()).toEqual([{ label: 'All Types', value: '' }]);
+  });
+
+  it('copies the event to clipboard and shows success toast', async () => {
+    const { fixture, toastSuccess } = setup();
+    const writeTextSpy = vi.fn(() => Promise.resolve());
+    stubClipboard(writeTextSpy);
+
+    const event = EVENTS[0];
+    fixture.componentInstance.copyEvent(event);
+    await Promise.resolve();
+
+    expect(writeTextSpy).toHaveBeenCalledWith(`[${event.timestamp}] [${event.severity}] ${event.eventType}: ${event.message}`);
+    expect(toastSuccess).toHaveBeenCalledWith('Event copied');
+  });
+
+  it('shows error toast when copying event to clipboard fails', async () => {
+    const { fixture, toastError } = setup();
+    stubClipboard(vi.fn(() => Promise.reject(new Error('copy failed'))));
+
+    fixture.componentInstance.copyEvent(EVENTS[0]);
+    await Promise.resolve();
+
+    expect(toastError).toHaveBeenCalledWith('Failed to copy event');
+  });
+  it('refetches from the first page when a custom date input loses focus', () => {
+    const { fixture, filters } = setup({ totalCount: 500 });
+    const component = fixture.componentInstance;
+    component.timeRange.set('custom');
+    fixture.detectChanges();
+
+    const inputs: HTMLInputElement[] = Array.from(fixture.nativeElement.querySelectorAll('input[type="datetime-local"]'));
+    expect(inputs).toHaveLength(2);
+
+    for (const input of inputs) {
+      component.onPageChange(3);
+      fixture.detectChanges();
+      const calls = filters.length;
+
+      input.dispatchEvent(new Event('blur'));
+      fixture.detectChanges();
+
+      expect(component.currentPage()).toBe(1);
+      expect(filters.length).toBe(calls + 1);
+      expect(lastFilter(filters).page).toBe(1);
+    }
+  });
+
+  it('toggles an expandable row with Enter and Space on its main area', () => {
+    const { fixture } = setup();
+    const main: HTMLElement = fixture.nativeElement.querySelector('.event-row__main--expandable');
+
+    main.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.expandedId()).toBe('event-1');
+
+    main.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    fixture.detectChanges();
+    expect(fixture.componentInstance.expandedId()).toBeNull();
+  });
+
+  it('leaves a row without details inert', () => {
+    const { fixture } = setup();
+    const main: HTMLElement = fixture.nativeElement.querySelectorAll('.event-row__main')[1];
+
+    expect(main.getAttribute('role')).toBeNull();
+    expect(main.getAttribute('tabindex')).toBeNull();
+
+    main.click();
+    main.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    main.dispatchEvent(new KeyboardEvent('keydown', { key: ' ' }));
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.expandedId()).toBeNull();
+  });
+
+  it('shows the dry run badge and tracking id only for events that have them', () => {
+    const { fixture } = setup({
+      events: [
+        appEvent({ id: 'dry', isDryRun: true, trackingId: 'track-123' }),
+        appEvent({ id: 'plain' }),
+      ],
+    });
+    const rows: HTMLElement[] = Array.from(fixture.nativeElement.querySelectorAll('.event-row'));
+
+    expect(rows[0].textContent).toContain('Dry Run');
+    expect(rows[0].querySelector('.event-row__tracking')!.textContent).toContain('track-123');
+    expect(rows[1].textContent).not.toContain('Dry Run');
+    expect(rows[1].querySelector('.event-row__tracking')).toBeNull();
+  });
+
+  it('applies a time range chosen through the select', () => {
+    const { fixture, filters } = setup({ totalCount: 500 });
+    const component = fixture.componentInstance;
+    component.fromDate.set('2026-07-01T00:00');
+    component.onPageChange(3);
+    fixture.detectChanges();
+
+    const trigger: HTMLElement = fixture.nativeElement.querySelectorAll('.select-trigger')[2];
+    trigger.click();
+    fixture.detectChanges();
+    const option = Array.from<HTMLElement>(fixture.nativeElement.querySelectorAll('.select-option')).find(
+      (el) => el.textContent!.trim() === 'Last 24 hours',
+    )!;
+    option.click();
+    fixture.detectChanges();
+
+    expect(component.timeRange()).toBe('24');
+    expect(component.fromDate()).toBe('');
+    expect(component.currentPage()).toBe(1);
+    expect(lastFilter(filters).fromDate).toBeDefined();
   });
 });

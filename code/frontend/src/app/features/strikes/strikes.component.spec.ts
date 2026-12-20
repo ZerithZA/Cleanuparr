@@ -1,13 +1,16 @@
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { of, throwError } from 'rxjs';
 import { StrikesApi } from '@core/api/strikes.api';
+import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
 import { DownloadItemStrikes, StrikeFilter } from '@core/models/strike.models';
 import { PaginatedResult } from '@core/models/pagination.model';
+import { PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { StrikesComponent } from './strikes.component';
 import { IntersectionObserverStub } from '../../../testing/intersection-observer.stub';
 
-const PAGE_SIZE_KEY = 'cleanuparr-page-size-strikes';
+const PAGE_SIZE_KEY = PAGE_SIZE_STORAGE_KEYS.strikes;
 
 const ITEMS: DownloadItemStrikes[] = [
   {
@@ -62,6 +65,7 @@ interface Harness {
   fixture: ComponentFixture<StrikesComponent>;
   filters: StrikeFilter[];
   deleted: string[];
+  toastError: ReturnType<typeof vi.fn>;
 }
 
 describe('StrikesComponent', () => {
@@ -71,7 +75,7 @@ describe('StrikesComponent', () => {
     localStorage.clear();
   });
 
-  function setup(options: { confirmed?: boolean; storedPageSize?: string; totalCount?: number } = {}): Harness {
+  function setup(options: { confirmed?: boolean; storedPageSize?: string; totalCount?: number; strikesLoadFails?: boolean; deleteStrikesFails?: boolean; firstRemoved?: boolean } = {}): Harness {
     localStorage.clear();
     if (options.storedPageSize !== undefined) {
       localStorage.setItem(PAGE_SIZE_KEY, options.storedPageSize);
@@ -80,6 +84,7 @@ describe('StrikesComponent', () => {
 
     const filters: StrikeFilter[] = [];
     const deleted: string[] = [];
+    const toastErrorSpy = vi.fn();
 
     TestBed.configureTestingModule({
       providers: [
@@ -88,8 +93,11 @@ describe('StrikesComponent', () => {
           useValue: {
             getStrikes: (filter: StrikeFilter) => {
               filters.push(filter);
+              if (options.strikesLoadFails) {
+                return throwError(() => new ApiError('failed to fetch strikes'));
+              }
               return of({
-                items: ITEMS,
+                items: options.firstRemoved ? [{ ...ITEMS[0], isRemoved: true }, ITEMS[1]] : ITEMS,
                 page: filter.page ?? 1,
                 pageSize: filter.pageSize ?? 50,
                 totalCount: options.totalCount ?? ITEMS.length,
@@ -99,9 +107,16 @@ describe('StrikesComponent', () => {
             getStrikeTypes: () => of(['FailedImport', 'SlowSpeed', 'Stalled']),
             deleteStrikesForItem: (id: string) => {
               deleted.push(id);
+              if (options.deleteStrikesFails) {
+                return throwError(() => new ApiError('delete failed'));
+              }
               return of(undefined);
             },
           },
+        },
+        {
+          provide: ToastService,
+          useValue: { error: toastErrorSpy, success: vi.fn() },
         },
         {
           provide: ConfirmService,
@@ -112,12 +127,28 @@ describe('StrikesComponent', () => {
 
     const fixture = TestBed.createComponent(StrikesComponent);
     fixture.detectChanges();
-    return { fixture, filters, deleted };
+    return { fixture, filters, deleted, toastError: toastErrorSpy };
   }
 
   function lastFilter(filters: StrikeFilter[]): StrikeFilter {
     return filters[filters.length - 1];
   }
+
+  it('shows the Removed badge only on removed items', () => {
+    const { fixture } = setup({ firstRemoved: true });
+    const rows: HTMLElement[] = Array.from(fixture.nativeElement.querySelectorAll('.strike-row__title'));
+    const badges = Array.from(fixture.nativeElement.querySelectorAll('app-badge')).map((b) => (b as HTMLElement).textContent!.trim());
+
+    expect(rows).toHaveLength(2);
+    expect(badges.filter((b) => b === 'Removed')).toHaveLength(1);
+  });
+
+  it('shows no Removed badge for items still present', () => {
+    const { fixture } = setup();
+    const badges = Array.from(fixture.nativeElement.querySelectorAll('app-badge')).map((b) => (b as HTMLElement).textContent!.trim());
+
+    expect(badges).not.toContain('Removed');
+  });
 
   it('sends only the populated filters to the api', () => {
     const { fixture, filters } = setup();
@@ -255,5 +286,22 @@ describe('StrikesComponent', () => {
     vi.advanceTimersByTime(30_000);
 
     expect(filters.length).toBe(afterInit + 1);
+  });
+
+  it('toasts the backend message when deleting strikes fails', async () => {
+    const { fixture, toastError } = setup({ deleteStrikesFails: true });
+    const component = fixture.componentInstance;
+
+    await component.deleteItemStrikes(ITEMS[0]);
+    fixture.detectChanges();
+
+    expect(toastError).toHaveBeenCalledWith('delete failed');
+  });
+
+  it('toasts the error message when loading strikes fails', () => {
+    const { fixture, toastError } = setup({ strikesLoadFails: true });
+
+    expect(toastError).toHaveBeenCalledWith('Failed to load strikes: failed to fetch strikes');
+    expect(fixture.nativeElement).toBeDefined();
   });
 });

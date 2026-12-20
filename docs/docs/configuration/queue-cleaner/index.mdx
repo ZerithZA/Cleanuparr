@@ -101,6 +101,62 @@ This setting will enable the processing of items that appear in the logs with th
 
 </div>
 
+<PrefixedSection prefix="errored">
+<div className={styles.section}>
+
+<SectionTitle>Errored Downloads Settings</SectionTitle>
+
+<ConfigSection
+  title="Max Strikes"
+>
+
+Number of strikes before a download the client reports as errored is removed from the queue. Set to 0 to disable, minimum 3 to enable.
+
+On each strike below the limit, Cleanuparr asks the download client to resume the download. Strikes reset once the download starts downloading again.
+
+This helps to handle cases such as an unavailable network path or a failed disk write.
+
+<Important>
+Supported for qBittorrent, Deluge, Transmission and uTorrent.
+</Important>
+
+</ConfigSection>
+
+<ConfigSection
+  title="Ignore Private"
+>
+
+When enabled, private torrents will be skipped during errored download cleaning. This is useful if you want to preserve private tracker content even when the client reports an error.
+
+</ConfigSection>
+
+<ConfigSection
+  title="Change Category"
+>
+
+When enabled, instead of deleting the item from the download client, Cleanuparr asks the *arr to change the download's category to the post-import category.
+
+<Important>
+The post-import category is configured per download client in your *arr application's settings, not in Cleanuparr. Cleanuparr only signals the *arr to perform the category change.
+</Important>
+
+</ConfigSection>
+
+<ConfigSection
+  title="Delete Private"
+>
+
+When enabled, private torrents that reach the maximum strikes will be deleted from the download client. Use with caution as this will permanently remove the download.
+
+<Warning>
+Setting this to true means private torrents will be permanently deleted, potentially affecting your private tracker account by receiving H&R if the seeding requirements are not met.
+</Warning>
+
+</ConfigSection>
+
+</div>
+</PrefixedSection>
+
 <PrefixedSection prefix="failed-import">
 <div className={styles.section}>
 
@@ -121,7 +177,7 @@ Number of strikes before a failed import download is removed from the queue. Set
 When enabled, private torrents will be skipped during failed import cleaning. This is useful if you want to preserve private tracker content even when imports fail.
 
 <Important>
-This setting needs a download client to be configured.
+This setting needs a download client of the matching protocol to be configured.
 </Important>
 
 </ConfigSection>
@@ -149,7 +205,7 @@ Setting this to true means private torrents will be permanently deleted, potenti
 </Warning>
 
 <Important>
-This setting needs a download client to be configured.
+This setting needs a download client of the matching protocol to be configured.
 </Important>
 
 </ConfigSection>
@@ -158,10 +214,10 @@ This setting needs a download client to be configured.
   title="Skip If Not Found In Client"
 >
 
-When enabled, torrents that are not found in any enabled torrent client will skip the failed import check. This is useful when the connection between Cleanuparr and your download client is temporarily broken or when the download client is down, preventing accidental removal of private torrents when their privacy status cannot be determined.
+When enabled, a download that is not found in any enabled client of its protocol skips the failed import check. A torrent is looked up in your torrent clients, a usenet download in your usenet clients. This is useful when the connection between Cleanuparr and your download client is temporarily broken or when the download client is down, preventing accidental removal of private torrents when their privacy status cannot be determined.
 
 <Important>
-This setting needs a download client to be configured.
+This setting needs a download client of the matching protocol to be configured.
 </Important>
 
 </ConfigSection>
@@ -312,6 +368,74 @@ Failures that a new release will not fix, because they are temporary or caused b
 
 </ConfigSection>
 
+<ConfigSection
+  title="Force Import"
+>
+
+An *arr sometimes refuses a completed download over a minor issue, and they could be imported just fine by hand.
+Cleanuparr recognises three such reasons:
+
+- `matched to series by ID`
+- `matched to movie by ID`
+- `Unable to determine if file is a sample`
+
+A reason counts when it contains one of those, whatever the casing.
+
+A file the *arr rejects as `Sample` is left out, and the rest of the download is imported.
+A download whose files are all samples goes back to the strike path.
+
+Turn this on if you want Cleanuparr to try importing a download blocked for those reasons instead of striking it.
+For a download to be imported it has to meet the following conditions:
+
+- every reason the *arr gave is one of the three above or `Sample`
+- the only summary line without a reason is the "One or more ... expected in this release were not imported or missing" line
+- the *arr resolved the series or movie the download was grabbed for
+- the *arr runs no import or scan right now, so files are left alone while they are being moved
+- every file the *arr found belongs to that series or movie
+- a series file maps to at least one episode
+- no file carries a rejection outside those three reasons, apart from `Sample`
+
+A check that can pass later, after the *arr stops being busy, makes the download wait and does not collect strikes.
+A check that cannot, such as the *arr offering no file to import, hands the download straight back to the strike path on that same run.
+
+Cleanuparr acts on a settled block right away.
+A block the *arr may still clear on its own has to survive two runs first.
+
+Cleanuparr asks the *arr to import, then waits for the answer.
+Each run spends at most one try, up to [Force Import Max Tries](#failed-import-force-import-max-tries).
+Waiting on a busy *arr costs you nothing, and so does an *arr Cleanuparr could not reach.
+An *arr that answers with an error spends the try, so a download can never sit outside the strike path forever.
+You get the notification after the download leaves the *arr queue and the *arr's own history records the import.
+Only an import recorded after Cleanuparr asked counts, so an earlier import of the same download proves nothing.
+Cleanuparr stays quiet about the removals it asked for itself.
+A download you delete in the *arr, or one the *arr drops without importing it, reports nothing.
+Cleanuparr stops waiting on an import that never lands 6 hours after it asked.
+
+<Important>
+This feature is supported only for:
+- Sonarr
+- Radarr
+- Whisparr
+- Sportarr
+</Important>
+
+[Max Strikes](#failed-import-max-strikes) does not gate this, so you can rescue imports with striking switched off.
+Once the tries run out Cleanuparr hands the download back to the normal failed import path.
+It collects strikes if you have striking on, and sits there if you do not.
+
+</ConfigSection>
+
+<ConfigSection
+  title="Force Import Max Tries"
+>
+
+The number of times Cleanuparr asks the *arr to import one download before giving up.
+Default 3, up to 5000.
+
+Each try costs one Queue Cleaner run, so a short run interval spends them faster. Cleanuparr gives the download another set of tries 6 hours later.
+
+</ConfigSection>
+
 </div>
 </PrefixedSection>
 
@@ -360,6 +484,25 @@ Determines which torrents this rule applies to:
 - **Public Torrents Only**: Rule only applies to public torrents
 - **Private Torrents Only**: Rule only applies to private torrents
 - **Public and Private Torrents**: Rule applies to all torrents
+
+</ConfigSection>
+
+<ConfigSection
+  title="Applies To"
+>
+
+Determines which downloads this rule applies to:
+- **New**: The item has no file in the *arr.
+- **Upgrade**: Every episode or movie in the download has a file in the *arr.
+- **All**: Rule applies to both new downloads and upgrades.
+
+A download where only some episodes have files matches only **All** rules.
+
+<Important>
+Sonarr, Radarr, Whisparr v2 and Whisparr v3 detect upgrades.
+Lidarr, Readarr, Chaptarr, Sportarr and LazyLibrarian cannot tell new downloads from upgrades.
+Their items match **All** rules and nothing else.
+</Important>
 
 </ConfigSection>
 
@@ -491,6 +634,25 @@ Determines which torrents this rule applies to:
 </ConfigSection>
 
 <ConfigSection
+  title="Applies To"
+>
+
+Determines which downloads this rule applies to:
+- **New**: The item has no file in the *arr.
+- **Upgrade**: Every episode or movie in the download has a file in the *arr.
+- **All**: Rule applies to both new downloads and upgrades.
+
+A download where only some episodes have files matches only **All** rules.
+
+<Important>
+Sonarr, Radarr, Whisparr v2 and Whisparr v3 detect upgrades.
+Lidarr, Readarr, Chaptarr, Sportarr and LazyLibrarian cannot tell new downloads from upgrades.
+Their items match **All** rules and nothing else.
+</Important>
+
+</ConfigSection>
+
+<ConfigSection
   title="Completion Percentage Range"
 >
 
@@ -551,6 +713,30 @@ When enabled, private torrents that reach the maximum strikes will be deleted fr
 <Warning>
 Setting this to true means private torrents will be permanently deleted, potentially affecting your private tracker account by receiving H&R if the seeding requirements are not met.
 </Warning>
+
+</ConfigSection>
+
+</div>
+</PrefixedSection>
+
+<PrefixedSection prefix="usenet">
+<div className={styles.section}>
+
+<SectionTitle>Usenet</SectionTitle>
+
+<p className={styles.sectionDescription}>
+  Behaviour specific to Usenet download clients such as SABnzbd.
+</p>
+
+<ConfigSection
+  title="Remove Failed SABnzbd Downloads"
+>
+
+Jobs SABnzbd marks as `Failed` are removed from the *arr queue and from SABnzbd, then searched again.
+
+<Important>
+Requires a SABnzbd download client. This is always on and is not configurable.
+</Important>
 
 </ConfigSection>
 

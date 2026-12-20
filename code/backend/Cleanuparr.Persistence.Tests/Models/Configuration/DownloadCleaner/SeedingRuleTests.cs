@@ -1,8 +1,8 @@
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Shouldly;
 using Xunit;
-using ValidationException = Cleanuparr.Domain.Exceptions.ValidationException;
 
 namespace Cleanuparr.Persistence.Tests.Models.Configuration.DownloadCleaner;
 
@@ -141,8 +141,27 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("At least one category must be specified");
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void Validate_WithBlankCategory_ThrowsValidationException(string category)
+    {
+        QBitSeedingRule config = new()
+        {
+            Name = "test-category",
+            Categories = ["movies", category],
+            MaxRatio = 2.0,
+            MinSeedTime = 0,
+            MaxSeedTime = -1,
+            DeleteSourceFiles = true
+        };
+
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
+        exception.Message.ShouldBe("Categories can not be empty");
     }
 
     #endregion
@@ -161,7 +180,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Rule name can not be empty");
     }
 
@@ -177,7 +196,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Rule name can not be empty");
     }
 
@@ -193,7 +212,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Rule name can not be empty");
     }
 
@@ -214,7 +233,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Either max ratio or max seed time must be set to a non-negative value");
     }
 
@@ -234,7 +253,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Either max ratio or max seed time must be set to a non-negative value");
     }
 
@@ -253,7 +272,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Max ratio must be -1 (disabled) or a non-negative number");
     }
 
@@ -272,7 +291,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Max seed time must be -1 (disabled) or a non-negative number");
     }
 
@@ -293,7 +312,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Min seed time can not be negative");
     }
 
@@ -313,7 +332,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Min seed time can not be negative");
     }
 
@@ -386,7 +405,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Min seeders can not be less than 0");
     }
 
@@ -445,7 +464,7 @@ public sealed class QBitSeedingRuleTests
             DeleteSourceFiles = true
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Max inactive days must be -1 (disabled) or a non-negative number");
     }
 

@@ -55,10 +55,27 @@ public sealed record DownloadClientConfig
     public string? Password { get; set; }
 
     /// <summary>
-    /// API key for authentication, used by clients like SABnzbd
+    /// API key for authentication, for clients that use one instead of a username/password.
     /// </summary>
     [SensitiveData]
     public string? ApiKey { get; set; }
+
+    /// <summary>
+    /// HTTP authentication scheme the client answers a reverse proxy's challenge with.
+    /// </summary>
+    public HttpAuthType HttpAuthType { get; set; } = HttpAuthType.Basic;
+
+    /// <summary>
+    /// Reverse proxy username for qBittorrent, Deluge and SABnzbd.
+    /// Other clients reuse Username.
+    /// </summary>
+    public string? HttpAuthUsername { get; set; }
+
+    /// <summary>
+    /// Reverse proxy password for qBittorrent, Deluge and SABnzbd.
+    /// </summary>
+    [SensitiveData]
+    public string? HttpAuthPassword { get; set; }
 
     /// <summary>
     /// The base URL path component, used by clients like Transmission and Deluge
@@ -97,23 +114,72 @@ public sealed record DownloadClientConfig
     public string? DownloadDirectoryTarget { get; set; }
 
     /// <summary>
+    /// Whether rTorrent labels are Flood tag lists: matched tag by tag, and unlinked downloads append a tag.
+    /// </summary>
+    public bool UseFloodTags { get; set; }
+
+    /// <summary>
     /// Validates the configuration
     /// </summary>
     public void Validate()
     {
         if (string.IsNullOrWhiteSpace(Name))
         {
-            throw new ValidationException($"Client name cannot be empty");
+            throw new CustomValidationException($"Client name cannot be empty");
         }
 
         if (Host is null)
         {
-            throw new ValidationException($"Host cannot be empty");
+            throw new CustomValidationException($"Host cannot be empty");
+        }
+
+        if (Host.IsAbsoluteUri && Host.UserInfo.Length > 0)
+        {
+            throw new CustomValidationException(
+                "Credentials in the URL are not supported. Use the HTTP authentication fields instead.");
         }
 
         if (!string.IsNullOrWhiteSpace(DownloadDirectorySource) != !string.IsNullOrWhiteSpace(DownloadDirectoryTarget))
         {
-            throw new ValidationException("Both download directory source and target must be set, or both must be empty");
+            throw new CustomValidationException("Both download directory source and target must be set, or both must be empty");
+        }
+
+        if (UseFloodTags && TypeName != DownloadClientTypeName.rTorrent)
+        {
+            throw new CustomValidationException("Flood tags are only supported for rTorrent");
+        }
+
+        if (TypeName.RequiresAuthField(DownloadClientAuthField.ApiKey) && string.IsNullOrWhiteSpace(ApiKey))
+        {
+            throw new CustomValidationException("API key cannot be empty");
+        }
+
+        if (TypeName.SupportsApiKeyAndCredentials() && !string.IsNullOrWhiteSpace(ApiKey) &&
+            (!string.IsNullOrWhiteSpace(Username) || !string.IsNullOrWhiteSpace(Password)))
+        {
+            throw new CustomValidationException("Use either an API key or a username and password, not both");
+        }
+
+        if (TypeName.ApiKeyConflictsWithHttpAuth() && !string.IsNullOrWhiteSpace(ApiKey) &&
+            !string.IsNullOrWhiteSpace(HttpAuthUsername))
+        {
+            throw new CustomValidationException(
+                "API key can't be combined with HTTP authentication. Use qBittorrent username/password instead.");
+        }
+
+        if (!TypeName.SupportsHttpAuth() && HttpAuthType != HttpAuthType.Basic)
+        {
+            throw new CustomValidationException($"{TypeName} does not support HTTP authentication");
+        }
+
+        if (HttpAuthType == HttpAuthType.Digest && string.IsNullOrWhiteSpace(DigestUsername))
+        {
+            throw new CustomValidationException("HTTP Digest authentication requires a username");
         }
     }
+
+    /// <summary>
+    /// Username sent for Digest auth.
+    /// </summary>
+    private string? DigestUsername => TypeName.UsesDedicatedHttpAuthFields() ? HttpAuthUsername : Username;
 }

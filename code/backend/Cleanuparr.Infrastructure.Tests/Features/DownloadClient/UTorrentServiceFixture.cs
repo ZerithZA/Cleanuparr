@@ -1,3 +1,4 @@
+using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.DownloadClient.UTorrent;
 using Cleanuparr.Infrastructure.Features.Files;
@@ -49,6 +50,13 @@ public class UTorrentServiceFixture : IDisposable
             .ReturnsForAnyArgs(callInfo => callInfo.ArgAt<Func<Task>>(0).Invoke());
     }
 
+    public Task<BlockFilesResult> BlockFilesAsync(IFileBlockingCapable sut, string downloadId, IReadOnlyList<string> ignoredDownloads) =>
+
+        new FileBlockingService(Substitute.For<ILogger<FileBlockingService>>(), FilenameEvaluator, BlocklistProvider, DryRunInterceptor)
+
+            .BlockUnwantedFilesAsync(sut, downloadId, ignoredDownloads);
+
+
     public UTorrentService CreateSut(DownloadClientConfig? config = null)
     {
         config ??= new DownloadClientConfig
@@ -71,22 +79,16 @@ public class UTorrentServiceFixture : IDisposable
 
         return new UTorrentService(
             Logger,
-            FilenameEvaluator,
-            Striker,
-            DryRunInterceptor,
-            HardLinkFileService,
             HttpClientProvider,
-            EventPublisher,
-            BlocklistProvider,
             config,
-            RuleEvaluator,
-            SeedingRuleEvaluator,
+            TimeProvider.System,
             ClientWrapper
         );
     }
 
     public void ResetMocks()
     {
+        JobContextSeed.SeedQueueCleanerConfig();
         SubstituteHelper.ClearPendingArgSpecs();
         Logger = Substitute.For<ILogger<UTorrentService>>();
         FilenameEvaluator = Substitute.For<IFilenameEvaluator>();

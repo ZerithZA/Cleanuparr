@@ -20,12 +20,13 @@ import {
 const CLIENT_A = 'E2E DC One';
 const CLIENT_B = 'E2E DC Two';
 const CLIENT_TRANSMISSION = 'E2E DC Transmission';
+const CLIENT_SABNZBD = 'E2E DC SABnzbd';
+const CLIENT_AMULE = 'E2E DC aMule';
 
 function clientPayload(name: string) {
   return {
     enabled: true,
     name,
-    type: 'Torrent',
     typeName: 'qBittorrent',
     host: 'http://localhost:8090',
     username: 'admin',
@@ -46,6 +47,32 @@ function transmissionClientPayload(name: string) {
   };
 }
 
+function sabnzbdClientPayload(name: string) {
+  return {
+    enabled: true,
+    name,
+    typeName: 'Sabnzbd',
+    host: 'http://localhost:8070',
+    apiKey: 'e2e-ui-key',
+    urlBase: '',
+    downloadDirectorySource: null,
+    downloadDirectoryTarget: null,
+  };
+}
+
+function amuleClientPayload(name: string) {
+  return {
+    enabled: true,
+    name,
+    typeName: 'Amule',
+    host: 'http://localhost:4711',
+    password: 'e2e-ui-password',
+    urlBase: '',
+    downloadDirectorySource: null,
+    downloadDirectoryTarget: null,
+  };
+}
+
 // Behavior-parity spec for the Download Cleaner form: global config, seeding-rule modal,
 // and the per-client sub-configs (the linkedSignal-backed part with the highest migration risk).
 test.describe.serial('Download Cleaner UI', () => {
@@ -56,9 +83,11 @@ test.describe.serial('Download Cleaner UI', () => {
     await createDownloadClient(token, clientPayload(CLIENT_A));
     await createDownloadClient(token, clientPayload(CLIENT_B));
     await createDownloadClient(token, transmissionClientPayload(CLIENT_TRANSMISSION));
+    await createDownloadClient(token, sabnzbdClientPayload(CLIENT_SABNZBD));
+    await createDownloadClient(token, amuleClientPayload(CLIENT_AMULE));
     const clients = await listDownloadClients(token);
     for (const c of clients) {
-      if (c.name === CLIENT_A || c.name === CLIENT_B || c.name === CLIENT_TRANSMISSION) createdIds.push(c.id);
+      if ([CLIENT_A, CLIENT_B, CLIENT_TRANSMISSION, CLIENT_SABNZBD, CLIENT_AMULE].includes(c.name)) createdIds.push(c.id);
     }
   });
 
@@ -138,6 +167,43 @@ test.describe.serial('Download Cleaner UI', () => {
     await expect(modal.locator('app-number-input').filter({ hasText: 'Max Inactive Days' })).toHaveCount(0);
   });
 
+  test('Delete Source Files is shown only for the delete action', async ({ page }) => {
+    await enableAndSelect(page);
+    await ensureAccordionExpanded(page, 'Seeding Rules', page.getByRole('button', { name: 'Add Seeding Rule' }));
+    await page.getByRole('button', { name: 'Add Seeding Rule' }).click();
+
+    const modal = page.getByRole('dialog', { name: 'Add Seeding Rule' });
+    await expect(modal).toBeVisible();
+    await expect(toggle(modal, 'Delete Source Files')).toBeVisible();
+
+    await selectOption(modal, 'Action', 'Stop');
+    await expect(toggle(modal, 'Delete Source Files')).toHaveCount(0);
+
+    await selectOption(modal, 'Action', 'Delete');
+    await expect(toggle(modal, 'Delete Source Files')).toBeVisible();
+  });
+
+  test('saves the stop action and shows it on the rule card', async ({ page }) => {
+    await enableAndSelect(page);
+    await ensureAccordionExpanded(page, 'Seeding Rules', page.getByRole('button', { name: 'Add Seeding Rule' }));
+    await page.getByRole('button', { name: 'Add Seeding Rule' }).click();
+
+    const modal = page.getByRole('dialog', { name: 'Add Seeding Rule' });
+    await expect(modal).toBeVisible();
+
+    await textInput(modal, 'Rule Name').fill('Stop Rule');
+    await addChip(modal, 'Categories', 'e2e-stop');
+    await numberInput(modal, 'Max Ratio').fill('2');
+    await selectOption(modal, 'Action', 'Stop');
+
+    await modal.getByRole('button', { name: 'Create', exact: true }).click();
+    await expect(modal).toBeHidden({ timeout: 10_000 });
+
+    const card = page.locator('.rule-card').filter({ hasText: 'Stop Rule' });
+    await expect(card.getByText('Action: Stop', { exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(card.getByText(/^Delete Files:/)).toHaveCount(0);
+  });
+
   test('per-client Dead Torrents requires strikes >= 3', async ({ page }) => {
     await enableAndSelect(page);
     const accordion = page.locator('app-accordion').filter({ hasText: 'Dead Torrents' });
@@ -166,5 +232,44 @@ test.describe.serial('Download Cleaner UI', () => {
     await expect(dialog).toBeVisible({ timeout: 5_000 });
     await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
     await expect(dialog).toBeHidden();
+  });
+
+  test('SABnzbd hides seeding rules, unlinked downloads and dead torrents, but keeps orphaned files', async ({ page }) => {
+    await enableAndSelect(page, CLIENT_SABNZBD);
+
+    await expect(page.locator('app-accordion').filter({ hasText: 'Seeding Rules' })).toHaveCount(0);
+    await expect(page.locator('app-accordion').filter({ hasText: 'Unlinked Downloads' })).toHaveCount(0);
+    await expect(page.locator('app-accordion').filter({ hasText: 'Dead Torrents' })).toHaveCount(0);
+    await expect(page.locator('app-accordion').filter({ hasText: 'Orphaned Files' })).toBeVisible();
+  });
+
+  test('the aMule seeding-rule modal offers only Delete and hides the privacy, tracker and source-file fields', async ({ page }) => {
+    await enableAndSelect(page, CLIENT_AMULE);
+    await ensureAccordionExpanded(page, 'Seeding Rules', page.getByRole('button', { name: 'Add Seeding Rule' }));
+    await page.getByRole('button', { name: 'Add Seeding Rule' }).click();
+
+    const modal = page.getByRole('dialog', { name: 'Add Seeding Rule' });
+    await expect(modal).toBeVisible();
+
+    await expect(modal.locator('app-select').filter({ hasText: 'Privacy Type' })).toHaveCount(0);
+    await expect(modal.locator('app-chip-input').filter({ hasText: 'Tracker Patterns' })).toHaveCount(0);
+    await expect(toggle(modal, 'Delete Source Files')).toHaveCount(0);
+
+    const action = modal.locator('app-select').filter({ hasText: 'Action' });
+    await action.getByRole('combobox').click();
+    await expect(action.getByRole('option')).toHaveCount(1);
+    await expect(action.getByRole('option', { name: 'Delete', exact: true })).toBeVisible();
+  });
+
+  test('a failed types load shows the error state and recovers on retry', async ({ page }) => {
+    await page.route('**/download_client/types', (route) => route.abort());
+    await loginAndGotoSettings(page, 'download-cleaner');
+
+    await expect(page.getByRole('heading', { name: 'Could not connect to server' })).toBeVisible();
+
+    await page.unroute('**/download_client/types');
+    await page.getByRole('button', { name: 'Retry' }).click();
+
+    await expect(toggle(page, 'Enabled')).toBeVisible();
   });
 });

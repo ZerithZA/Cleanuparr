@@ -1,5 +1,5 @@
-import { Component, ChangeDetectionStrategy, inject, signal, computed, viewChild, viewChildren, effect, untracked, linkedSignal } from '@angular/core';
-import { rxResource } from '@angular/core/rxjs-interop';
+import { Component, ChangeDetectionStrategy, inject, signal, computed, viewChild, viewChildren, effect, untracked, linkedSignal, WritableSignal } from '@angular/core';
+import { forkJoin } from 'rxjs';
 import { form, min, validate, FormField } from '@angular/forms/signals';
 import { NgIconComponent } from '@ng-icons/core';
 import { CdkDragDrop, CdkDropList, CdkDrag, CdkDragHandle, moveItemInArray } from '@angular/cdk/drag-drop';
@@ -12,6 +12,7 @@ import {
   type SelectOption,
 } from '@ui';
 import { DownloadCleanerApi } from '@core/api/download-cleaner.api';
+import { DownloadClientApi, indexClientTypes } from '@core/api/download-client.api';
 import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
@@ -20,10 +21,12 @@ import {
   DeadTorrentConfigModel, OrphanedFilesConfig,
   createDefaultUnlinkedConfig, createDefaultDeadTorrentConfig, createDefaultOrphanedFilesConfig,
 } from '@shared/models/download-cleaner-config.model';
+import { DownloadClientTypeInfo } from '@shared/models/download-client-config.model';
 import { ScheduleOptions } from '@shared/models/queue-cleaner-config.model';
-import { ScheduleUnit, DownloadClientTypeName } from '@shared/models/enums';
+import { ScheduleUnit, DownloadClientTypeName, DownloadClientCapability, SeedingRuleAction } from '@shared/models/enums';
 import { HasPendingChanges } from '@core/guards/pending-changes.guard';
-import { DeferredLoader } from '@shared/utils/loading.util';
+import { createSettingsResource, saveSettings } from '@shared/utils/settings-resource.util';
+import { createDirtyTracker, DirtyTracker } from '@shared/utils/dirty-tracker.util';
 import { generateCronExpression, parseCronToJobSchedule } from '@shared/utils/schedule.util';
 import { SeedingRuleModalComponent } from './seeding-rule-modal.component';
 
@@ -54,6 +57,7 @@ interface DeadTorrentFormModel {
   enabled: boolean;
   targetCategory: string;
   useTag: boolean;
+  ignoreSeeders: boolean;
   maxStrikes: number | null;
   categories: string[];
 }
@@ -84,22 +88,34 @@ interface OrphanedFilesFormModel {
 })
 export class DownloadCleanerComponent implements HasPendingChanges {
   private readonly api = inject(DownloadCleanerApi);
+  private readonly downloadClientApi = inject(DownloadClientApi);
   private readonly toast = inject(ToastService);
   private readonly confirm = inject(ConfirmService);
   private readonly chipInputs = viewChildren(ChipInputComponent);
   private readonly seedingRuleModal = viewChild(SeedingRuleModalComponent);
 
-  private readonly savedSnapshot = signal('');
+  private hasCapability(typeName: DownloadClientTypeName | undefined, capability: DownloadClientCapability): boolean {
+    return !!typeName && (this.typesByName()[typeName]?.capabilities ?? []).includes(capability);
+  }
+
   private readonly orphanedFilesSnapshots = signal<Record<string, string>>({});
+
+  readonly SeedingRuleAction = SeedingRuleAction;
 
   readonly scheduleUnitOptions = SCHEDULE_UNIT_OPTIONS;
 
-  private readonly configResource = rxResource({
-    stream: () => this.api.getConfig(),
+  private readonly settings = createSettingsResource({
+    load: () => forkJoin({ config: this.api.getConfig(), types: this.downloadClientApi.getTypes() }),
+    errorMessage: 'Failed to load download cleaner settings',
   });
+  private readonly loadResource = this.settings.resource;
 
-  readonly loader = new DeferredLoader();
-  readonly loadError = computed(() => !!this.configResource.error());
+  /** Type info indexed by type name, from the backend; empty while loading or on error. */
+  private readonly typesByName = computed<Partial<Record<DownloadClientTypeName, DownloadClientTypeInfo>>>(() =>
+    this.loadResource.hasValue() ? indexClientTypes(this.loadResource.value().types) : {});
+
+  readonly loader = this.settings.loader;
+  readonly loadError = this.settings.loadError;
   readonly saving = signal(false);
   readonly saved = signal(false);
   readonly unlinkedSaving = signal(false);
@@ -163,27 +179,32 @@ export class DownloadCleanerComponent implements HasPendingChanges {
     this.selectedClient()?.downloadClientTypeName === DownloadClientTypeName.Transmission
   );
 
-  readonly isTagFilterableClient = computed(() => {
-    const typeName = this.selectedClient()?.downloadClientTypeName;
-    return typeName === DownloadClientTypeName.qBittorrent || typeName === DownloadClientTypeName.Transmission;
-  });
+  readonly isRestrictedSeedingClient = computed(() =>
+    this.selectedClient()?.downloadClientTypeName === DownloadClientTypeName.Amule
+  );
 
-  readonly isSeedersFilterableClient = computed(() => {
-    const typeName = this.selectedClient()?.downloadClientTypeName;
-    return typeName === DownloadClientTypeName.qBittorrent
-      || typeName === DownloadClientTypeName.Deluge
-      || typeName === DownloadClientTypeName.Transmission
-      || typeName === DownloadClientTypeName.uTorrent;
-  });
+  readonly isTagFilterableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.TagFiltering));
+
+  readonly isTaggingCapableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.Tagging));
+
+  readonly isSeedersFilterableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.SeedersFiltering));
 
   // Dead torrent detection needs a seeder count; rTorrent does not report one.
-  readonly isDeadTorrentCapableClient = computed(() => {
-    const typeName = this.selectedClient()?.downloadClientTypeName;
-    return typeName === DownloadClientTypeName.qBittorrent
-      || typeName === DownloadClientTypeName.Deluge
-      || typeName === DownloadClientTypeName.Transmission
-      || typeName === DownloadClientTypeName.uTorrent;
-  });
+  readonly isDeadTorrentCapableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.DeadTorrent));
+
+  readonly isIgnoreSeedersCapableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.IgnoreSeeders));
+
+  /** Seeding rules need seeding support (SABnzbd has none). */
+  readonly isSeedingCleanupCapableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.SeedingCleanup));
+
+  readonly isUnlinkedCapableClient = computed(() =>
+    this.hasCapability(this.selectedClient()?.downloadClientTypeName as DownloadClientTypeName, DownloadClientCapability.Unlinked));
 
   readonly seedingRulesExpanded = signal(false);
   readonly unlinkedExpanded = signal(false);
@@ -256,6 +277,18 @@ export class DownloadCleanerComponent implements HasPendingChanges {
     min(p.purgeAfterHours, 1);
   });
 
+  private readonly dirtyTracker = createDirtyTracker(this.model);
+  readonly dirty = this.dirtyTracker.dirty;
+
+  private readonly unlinkedDirtyTracker = createDirtyTracker(this.unlinkedModel);
+  readonly unlinkedDirty = this.unlinkedDirtyTracker.dirty;
+
+  private readonly deadTorrentDirtyTracker = createDirtyTracker(this.deadTorrentModel);
+  readonly deadTorrentDirty = this.deadTorrentDirtyTracker.dirty;
+
+  private readonly orphanedFilesDirtyTracker = createDirtyTracker(this.orphanedFilesModel);
+  readonly orphanedFilesDirty = this.orphanedFilesDirtyTracker.dirty;
+
   private toUnlinkedModel(c: UnlinkedConfigModel | null): UnlinkedFormModel {
     const d = c ?? createDefaultUnlinkedConfig();
     return {
@@ -273,6 +306,7 @@ export class DownloadCleanerComponent implements HasPendingChanges {
       enabled: d.enabled,
       targetCategory: d.targetCategory,
       useTag: d.useTag,
+      ignoreSeeders: d.ignoreSeeders,
       maxStrikes: d.maxStrikes,
       categories: [...(d.categories ?? [])],
     };
@@ -306,7 +340,7 @@ export class DownloadCleanerComponent implements HasPendingChanges {
     });
 
     effect(() => {
-      const dc = this.configResource.hasValue() ? this.configResource.value() : undefined;
+      const dc = this.loadResource.hasValue() ? this.loadResource.value().config : undefined;
       if (!dc) {
         return;
       }
@@ -349,52 +383,42 @@ export class DownloadCleanerComponent implements HasPendingChanges {
 
         // Defer snapshot so constructor effects (e.g. schedule unit clamping) settle first
         queueMicrotask(() => {
-          this.savedSnapshot.set(this.buildSnapshot());
+          this.dirtyTracker.markSaved();
         });
       });
     });
 
+    // Re-syncs the three per-client trackers' saved baseline whenever the selected client
+    // changes: the linkedSignal models above already recompute from the per-client snapshot
+    // Records, so this just captures that recomputed value as "clean" for the new client.
     effect(() => {
-      if (this.configResource.error()) {
-        this.toast.error('Failed to load download cleaner settings');
+      const id = this.selectedClientId();
+      if (!id) {
+        return;
       }
-    });
-
-    effect(() => {
-      if (this.configResource.isLoading()) {
-        this.loader.start();
-      } else {
-        this.loader.stop();
-      }
+      untracked(() => {
+        this.clientSwitchCount++;
+        this.unlinkedDirtyTracker.markSaved();
+        this.deadTorrentDirtyTracker.markSaved();
+        this.orphanedFilesDirtyTracker.markSaved();
+      });
     });
   }
 
-  readonly unlinkedDirty = computed(() => {
-    const id = this.selectedClientId();
-    if (!id) {
-      return false;
-    }
-    const saved = this.unlinkedSnapshots()[id] ?? JSON.stringify(this.toUnlinkedModel(null));
-    return saved !== JSON.stringify(this.unlinkedModel());
-  });
+  private clientSwitchCount = 0;
 
-  readonly deadTorrentDirty = computed(() => {
-    const id = this.selectedClientId();
-    if (!id) {
-      return false;
+  /** Resyncs a model rehydrated from the pre-save snapshot when the user left and returned mid-save without editing. */
+  private applySavedClientModel<T>(
+    model: WritableSignal<T>,
+    tracker: DirtyTracker<T>,
+    switchCountAtSave: number,
+    value: T,
+  ): void {
+    if (this.clientSwitchCount !== switchCountAtSave && !tracker.dirty()) {
+      model.set(value);
     }
-    const saved = this.deadTorrentSnapshots()[id] ?? JSON.stringify(this.toDeadTorrentModel(null));
-    return saved !== JSON.stringify(this.deadTorrentModel());
-  });
-
-  readonly orphanedFilesDirty = computed(() => {
-    const id = this.selectedClientId();
-    if (!id) {
-      return false;
-    }
-    const saved = this.orphanedFilesSnapshots()[id] ?? JSON.stringify(this.toOrphanedFilesModel(null));
-    return saved !== JSON.stringify(this.orphanedFilesModel());
-  });
+    tracker.markSaved(value);
+  }
 
   readonly hasGlobalErrors = computed(() =>
     this.dcForm().invalid() || this.chipInputs().some(c => c.hasUncommittedInput())
@@ -403,7 +427,7 @@ export class DownloadCleanerComponent implements HasPendingChanges {
   private config: DownloadCleanerConfig | null = null;
 
   retry(): void {
-    this.configResource.reload();
+    this.settings.retry();
   }
 
   // --- Seeding rule modal CRUD ---
@@ -440,7 +464,7 @@ export class DownloadCleanerComponent implements HasPendingChanges {
         this.toast.success('Seeding rule deleted');
         this.reloadSeedingRules(clientId);
       },
-      error: () => this.toast.error('Failed to delete seeding rule'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
@@ -459,8 +483,8 @@ export class DownloadCleanerComponent implements HasPendingChanges {
 
     const orderedIds = rules.map(r => r.id!).filter(Boolean);
     this.api.reorderSeedingRules(clientId, orderedIds).subscribe({
-      error: () => {
-        this.toast.error('Failed to reorder seeding rules');
+      error: (err: ApiError) => {
+        this.toast.error(err.message);
         this.reloadSeedingRules(clientId);
       },
     });
@@ -475,8 +499,8 @@ export class DownloadCleanerComponent implements HasPendingChanges {
         );
         this.rulesReloading.set(false);
       },
-      error: () => {
-        this.toast.error('Failed to reload seeding rules');
+      error: (err: ApiError) => {
+        this.toast.error(`Failed to reload seeding rules: ${err.message}`);
         this.rulesReloading.set(false);
       },
     });
@@ -514,19 +538,19 @@ export class DownloadCleanerComponent implements HasPendingChanges {
       ignoredRootDirs: m.ignoredRootDirs,
       categories: m.categories,
     };
+    const switchCountAtSave = this.clientSwitchCount;
 
-    this.unlinkedSaving.set(true);
-    this.api.updateUnlinkedConfig(clientId, dto).subscribe({
-      next: () => {
-        this.toast.success('Unlinked config saved');
-        this.unlinkedSaving.set(false);
-        this.unlinkedSaved.set(true);
-        setTimeout(() => this.unlinkedSaved.set(false), 1500);
+    saveSettings({
+      request: this.api.updateUnlinkedConfig(clientId, dto),
+      toast: this.toast,
+      saving: this.unlinkedSaving,
+      saved: this.unlinkedSaved,
+      successMessage: 'Unlinked config saved',
+      onSaved: () => {
         this.unlinkedSnapshots.update(s => ({ ...s, [clientId]: JSON.stringify(m) }));
-      },
-      error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400 ? err.message : 'Failed to save unlinked config');
-        this.unlinkedSaving.set(false);
+        if (this.selectedClientId() === clientId) {
+          this.applySavedClientModel(this.unlinkedModel, this.unlinkedDirtyTracker, switchCountAtSave, m);
+        }
       },
     });
   }
@@ -543,22 +567,23 @@ export class DownloadCleanerComponent implements HasPendingChanges {
       enabled: m.enabled,
       targetCategory: m.targetCategory,
       useTag: m.useTag,
+      ignoreSeeders: m.ignoreSeeders,
       maxStrikes: m.maxStrikes ?? 0,
       categories: m.categories,
     };
+    const switchCountAtSave = this.clientSwitchCount;
 
-    this.deadTorrentSaving.set(true);
-    this.api.updateDeadTorrentConfig(clientId, dto).subscribe({
-      next: () => {
-        this.toast.success('Dead torrent config saved');
-        this.deadTorrentSaving.set(false);
-        this.deadTorrentSaved.set(true);
-        setTimeout(() => this.deadTorrentSaved.set(false), 1500);
+    saveSettings({
+      request: this.api.updateDeadTorrentConfig(clientId, dto),
+      toast: this.toast,
+      saving: this.deadTorrentSaving,
+      saved: this.deadTorrentSaved,
+      successMessage: 'Dead torrent config saved',
+      onSaved: () => {
         this.deadTorrentSnapshots.update(s => ({ ...s, [clientId]: JSON.stringify(m) }));
-      },
-      error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400 ? err.message : 'Failed to save dead torrent config');
-        this.deadTorrentSaving.set(false);
+        if (this.selectedClientId() === clientId) {
+          this.applySavedClientModel(this.deadTorrentModel, this.deadTorrentDirtyTracker, switchCountAtSave, m);
+        }
       },
     });
   }
@@ -579,19 +604,19 @@ export class DownloadCleanerComponent implements HasPendingChanges {
       minFileAgeHours: m.minFileAgeHours ?? 24,
       purgeAfterHours: m.purgeAfterHours ?? undefined,
     };
+    const switchCountAtSave = this.clientSwitchCount;
 
-    this.orphanedFilesSaving.set(true);
-    this.api.updateOrphanedFilesConfig(clientId, dto).subscribe({
-      next: () => {
-        this.toast.success('Orphaned files settings saved');
-        this.orphanedFilesSaving.set(false);
-        this.orphanedFilesSaved.set(true);
-        setTimeout(() => this.orphanedFilesSaved.set(false), 1500);
+    saveSettings({
+      request: this.api.updateOrphanedFilesConfig(clientId, dto),
+      toast: this.toast,
+      saving: this.orphanedFilesSaving,
+      saved: this.orphanedFilesSaved,
+      successMessage: 'Orphaned files settings saved',
+      onSaved: () => {
         this.orphanedFilesSnapshots.update(s => ({ ...s, [clientId]: JSON.stringify(m) }));
-      },
-      error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400 ? err.message : 'Failed to save orphaned files settings');
-        this.orphanedFilesSaving.set(false);
+        if (this.selectedClientId() === clientId) {
+          this.applySavedClientModel(this.orphanedFilesModel, this.orphanedFilesDirtyTracker, switchCountAtSave, m);
+        }
       },
     });
   }
@@ -616,32 +641,15 @@ export class DownloadCleanerComponent implements HasPendingChanges {
       ignoredDownloads: m.ignoredDownloads,
     };
 
-    this.saving.set(true);
-    this.api.updateConfig(config).subscribe({
-      next: () => {
-        this.toast.success('Download cleaner settings saved');
-        this.saving.set(false);
-        this.saved.set(true);
-        setTimeout(() => this.saved.set(false), 1500);
-        this.savedSnapshot.set(this.buildSnapshot());
-      },
-      error: (err: ApiError) => {
-        this.toast.error(err.statusCode === 400
-          ? err.message
-          : 'Failed to save download cleaner settings');
-        this.saving.set(false);
-      },
+    saveSettings({
+      request: this.api.updateConfig(config),
+      toast: this.toast,
+      saving: this.saving,
+      saved: this.saved,
+      successMessage: 'Download cleaner settings saved',
+      onSaved: () => this.dirtyTracker.markSaved(m),
     });
   }
-
-  private buildSnapshot(): string {
-    return JSON.stringify(this.model());
-  }
-
-  readonly dirty = computed(() => {
-    const saved = this.savedSnapshot();
-    return saved !== '' && saved !== this.buildSnapshot();
-  });
 
   hasPendingChanges(): boolean {
     return this.dirty() || this.unlinkedDirty() || this.deadTorrentDirty() || this.orphanedFilesDirty()

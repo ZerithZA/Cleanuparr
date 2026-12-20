@@ -1,16 +1,26 @@
 ﻿using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Entities.Arr.Queue;
+using Cleanuparr.Domain.Entities.HealthCheck;
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.Files;
+using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
+using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Features.Jobs;
-using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
+using Cleanuparr.Infrastructure.Features.MalwareBlocker;
+using Cleanuparr.Infrastructure.Http;
+using Cleanuparr.Infrastructure.Interceptors;
+using Cleanuparr.Infrastructure.Services;
+using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
+using Cleanuparr.Persistence.Models.Events;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -41,9 +51,9 @@ public class DownloadCleanerIntegrationTests : IDisposable
             Substitute.For<ILogger<DownloadCleaner>>(),
             _fixture.DataContext,
             _fixture.Cache,
-            _fixture.MessageBus,
+            _fixture.RemovalQueue.Writer,
             _fixture.ArrClientFactory,
-            _fixture.ArrQueueIterator,
+            _fixture.ArrQueueReader,
             _fixture.DownloadServiceFactory,
             _fixture.EventPublisher,
             _fixture.TimeProvider,
@@ -52,15 +62,16 @@ public class DownloadCleanerIntegrationTests : IDisposable
             _fixture.DeadTorrentService,
             _fixture.OrphanedFilesService,
             _fixture.DryRunInterceptor,
+            _fixture.ForceImportService,
             _fixture.LazyLibrarianService);
     }
 
     /// <summary>
     /// Creates a mock download service that uses the actual DB config (so seeding rules match by ID).
     /// </summary>
-    private static IDownloadService CreateMockDownloadServiceWithDbConfig(DownloadClientConfig dbConfig)
+    private static IMockDownloadService CreateMockDownloadServiceWithDbConfig(DownloadClientConfig dbConfig)
     {
-        var mock = Substitute.For<IDownloadService>();
+        var mock = Substitute.For<IMockDownloadService>();
         mock.ClientConfig.Returns(dbConfig);
         mock.LoginAsync().Returns(Task.CompletedTask);
         return mock;
@@ -87,7 +98,7 @@ public class DownloadCleanerIntegrationTests : IDisposable
         _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<DownloadClientConfig>())
             .Returns(mockDownloadService);
 
-        // Setup arr queue iterator to return the arr-managed hash
+        // Setup arr queue reader to return the arr-managed hash
         var queueRecord = new QueueRecord
         {
             Id = 1,
@@ -95,19 +106,18 @@ public class DownloadCleanerIntegrationTests : IDisposable
             Protocol = "torrent",
             DownloadId = arrManagedHash
         };
-        _fixture.SetupArrQueueIterator(queueRecord);
+        _fixture.SetupArrQueueReader(queueRecord);
 
         var sut = CreateSut();
 
         // Act - advance time past the 10s delay
         var executeTask = sut.ExecuteAsync();
-        _fixture.TimeProvider.Advance(TimeSpan.FromSeconds(15));
-        await executeTask;
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
 
         // Assert: Only the orphaned download should be passed to filter/clean
-        mockDownloadService.Received().FilterDownloadsToBeCleanedAsync(
+        mockDownloadService.Received().FilterDownloadsToBeCleaned(
             Arg.Is<List<ITorrentItemWrapper>>(list =>
-                list.Count == 1 && list[0].Hash == orphanedHash),
+                list.Count == 1 && list[0].DownloadId == orphanedHash),
             Arg.Any<List<ISeedingRule>>());
     }
 
@@ -135,26 +145,19 @@ public class DownloadCleanerIntegrationTests : IDisposable
             .Returns(mockDownloadService);
 
         // No arr-managed downloads
-        _fixture.ArrQueueIterator.Iterate(
-                Arg.Any<IArrClient>(), Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>())
-            .Returns(ci =>
-            {
-                var callback = ci.Arg<Func<IReadOnlyList<QueueRecord>, Task>>();
-                return callback(Array.Empty<QueueRecord>());
-            });
+        _fixture.ArrQueueReader.ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
         // Act
         var executeTask = sut.ExecuteAsync();
-        _fixture.TimeProvider.Advance(TimeSpan.FromSeconds(15));
-        await executeTask;
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
 
         // Assert: Only the non-ignored download should be processed
-        mockDownloadService.Received().FilterDownloadsToBeCleanedAsync(
+        mockDownloadService.Received().FilterDownloadsToBeCleaned(
             Arg.Is<List<ITorrentItemWrapper>>(list =>
-                list.Count == 1 && list[0].Hash == "normal_hash"),
+                list.Count == 1 && list[0].DownloadId == "normal_hash"),
             Arg.Any<List<ISeedingRule>>());
     }
 
@@ -178,53 +181,16 @@ public class DownloadCleanerIntegrationTests : IDisposable
     public async Task CleanedDownload_PublishesDownloadCleanedEvent()
     {
         // Arrange
-        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
-        var downloadClient = TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
-        TestDataContextFactory.AddSeedingRule(_fixture.DataContext);
-
-        var torrent = CreateMockTorrentItem("cleaned_hash_abc", "Completed.Movie.2024");
-
-        var mockDownloadService = CreateMockDownloadServiceWithDbConfig(downloadClient);
-        mockDownloadService.GetSeedingDownloads().Returns([torrent]);
-        mockDownloadService.FilterDownloadsToBeCleanedAsync(
-            Arg.Any<List<ITorrentItemWrapper>>(), Arg.Any<List<ISeedingRule>>())
-            .Returns(ci => ci.Arg<List<ITorrentItemWrapper>>());
-
-        // Configure CleanDownloadsAsync to simulate what real DownloadService does:
-        // set ContextProvider keys and call real EventPublisher
-        mockDownloadService.CleanDownloadsAsync(
-            Arg.Any<List<ITorrentItemWrapper>>(), Arg.Any<List<ISeedingRule>>())
-            .Returns(async ci =>
-            {
-                ContextProvider.Set(ContextProvider.Keys.ItemName, "Completed.Movie.2024");
-                ContextProvider.Set(ContextProvider.Keys.Hash, "cleaned_hash_abc");
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, downloadClient.ExternalOrInternalUrl);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientId, downloadClient.Id);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientType, downloadClient.TypeName);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientName, downloadClient.Name);
-                await _fixture.EventPublisher.PublishDownloadCleaned(
-                    1.5, TimeSpan.FromHours(24), "completed", CleanReason.MaxRatioReached);
-            });
-
-        _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<DownloadClientConfig>())
-            .Returns(mockDownloadService);
-
-        // No arr-managed downloads
-        _fixture.ArrQueueIterator.Iterate(
-                Arg.Any<IArrClient>(), Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>())
-            .Returns(ci =>
-            {
-                var callback = ci.Arg<Func<IReadOnlyList<QueueRecord>, Task>>();
-                return callback(Array.Empty<QueueRecord>());
-            });
+        ITorrentItemWrapper torrent = CreateMockTorrentItem(
+            "cleaned_hash_abc", "Completed.Movie.2024", category: "completed", ratio: 1.5, seedingHours: 24);
+        RecordingDownloadService downloadService = SetupSeedingRuleRun(SeedingRuleAction.Delete, torrent);
+        DownloadClientConfig downloadClient = downloadService.ClientConfig;
 
         var sut = CreateSut();
 
         // Act
         var executeTask = sut.ExecuteAsync();
-        _fixture.TimeProvider.Advance(TimeSpan.FromSeconds(15));
-        await executeTask;
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
 
         // Assert: Full DownloadCleaned event property verification
         var events = await _fixture.EventsContext.Events.ToListAsync();
@@ -267,43 +233,24 @@ public class DownloadCleanerIntegrationTests : IDisposable
 
         var mockDownloadService = CreateMockDownloadServiceWithDbConfig(downloadClient);
         mockDownloadService.GetSeedingDownloads().Returns([torrent]);
-        mockDownloadService.FilterDownloadsToChangeCategoryAsync(
+        mockDownloadService.FilterDownloadsToChangeCategory(
             Arg.Any<List<ITorrentItemWrapper>>(), Arg.Any<UnlinkedConfig>())
             .Returns(ci => ci.Arg<List<ITorrentItemWrapper>>());
-
-        // Configure ChangeCategoryForNoHardLinksAsync to simulate what real DownloadService does
-        mockDownloadService.ChangeCategoryForNoHardLinksAsync(
-            Arg.Any<List<ITorrentItemWrapper>>(), Arg.Any<UnlinkedConfig>())
-            .Returns(async ci =>
-            {
-                ContextProvider.Set(ContextProvider.Keys.ItemName, "NoLinks.Movie.2024");
-                ContextProvider.Set(ContextProvider.Keys.Hash, "unlinked_hash_xyz");
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientUrl, downloadClient.ExternalOrInternalUrl);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientId, downloadClient.Id);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientType, downloadClient.TypeName);
-                ContextProvider.Set(ContextProvider.Keys.DownloadClientName, downloadClient.Name);
-                await _fixture.EventPublisher.PublishCategoryChanged("completed", "unlinked");
-            });
+        mockDownloadService.GetHardLinkScanItemsAsync(Arg.Any<ITorrentItemWrapper>())
+            .Returns(Task.FromResult<IEnumerable<(string FilePath, HardLinkScanAction Action)>?>([]));
 
         _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<DownloadClientConfig>())
             .Returns(mockDownloadService);
 
         // No arr-managed downloads
-        _fixture.ArrQueueIterator.Iterate(
-                Arg.Any<IArrClient>(), Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>())
-            .Returns(ci =>
-            {
-                var callback = ci.Arg<Func<IReadOnlyList<QueueRecord>, Task>>();
-                return callback(Array.Empty<QueueRecord>());
-            });
+        _fixture.ArrQueueReader.ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
         // Act
         var executeTask = sut.ExecuteAsync();
-        _fixture.TimeProvider.Advance(TimeSpan.FromSeconds(15));
-        await executeTask;
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
 
         // Assert: Full CategoryChanged event property verification
         var events = await _fixture.EventsContext.Events.ToListAsync();
@@ -332,12 +279,201 @@ public class DownloadCleanerIntegrationTests : IDisposable
             .NotifyCategoryChanged("completed", "unlinked", false);
     }
 
-    private static ITorrentItemWrapper CreateMockTorrentItem(string hash, string name, string? category = null)
+    [Fact]
+    public async Task StopRule_StopsTheDownloadAndPublishesDownloadStoppedEvent()
+    {
+        // Arrange
+        RecordingDownloadService downloadService = SetupSeedingRuleRun(
+            SeedingRuleAction.Stop,
+            CreateMockTorrentItem("stop_hash", "Seeding.Movie.2024", category: "completed", ratio: 2.0, seedingHours: 10));
+
+        DownloadCleaner sut = CreateSut();
+
+        // Act
+        Task executeTask = sut.ExecuteAsync();
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
+
+        // Assert: the torrent was stopped and stayed in the client
+        downloadService.StoppedHashes.ShouldBe(["stop_hash"]);
+        downloadService.DeletedHashes.ShouldBeEmpty();
+
+        List<AppEvent> events = await _fixture.EventsContext.Events.ToListAsync();
+        AppEvent stoppedEvent = events.ShouldHaveSingleItem();
+        stoppedEvent.EventType.ShouldBe(EventType.DownloadStopped);
+        stoppedEvent.Severity.ShouldBe(EventSeverity.Important);
+        stoppedEvent.ItemTitle.ShouldBe("Seeding.Movie.2024");
+        stoppedEvent.ItemHash.ShouldBe("stop_hash");
+        stoppedEvent.CleanedCategory.ShouldBe("completed");
+        stoppedEvent.SeedRatio.ShouldBe(2.0);
+        stoppedEvent.SeedingTimeHours.ShouldBe(10.0);
+        stoppedEvent.CleanReason.ShouldBe(CleanReason.MaxRatioReached);
+
+        await _fixture.NotificationPublisher.Received(1)
+            .NotifyDownloadStopped(2.0, TimeSpan.FromHours(10), "completed", CleanReason.MaxRatioReached);
+    }
+
+    [Fact]
+    public async Task StopRule_SecondRunOverTheStoppedDownload_DoesNothing()
+    {
+        // Arrange
+        ITorrentItemWrapper torrent = CreateMockTorrentItem(
+            "stop_hash", "Seeding.Movie.2024", category: "completed", ratio: 2.0, seedingHours: 10);
+        RecordingDownloadService downloadService = SetupSeedingRuleRun(SeedingRuleAction.Stop, torrent);
+
+        Task firstRun = CreateSut().ExecuteAsync();
+        await _fixture.TimeProvider.AdvanceUntilCompleted(firstRun);
+
+        // The clients keep listing a stopped torrent as seeding.
+        torrent.IsStopped.Returns(true);
+
+        // Act
+        Task secondRun = CreateSut().ExecuteAsync();
+        await _fixture.TimeProvider.AdvanceUntilCompleted(secondRun);
+
+        // Assert: no second stop and no second event
+        downloadService.StoppedHashes.ShouldBe(["stop_hash"]);
+
+        List<AppEvent> events = await _fixture.EventsContext.Events.ToListAsync();
+        events.ShouldHaveSingleItem();
+
+        await _fixture.NotificationPublisher.Received(1)
+            .NotifyDownloadStopped(Arg.Any<double>(), Arg.Any<TimeSpan>(), Arg.Any<string>(), Arg.Any<CleanReason>());
+    }
+
+    [Fact]
+    public async Task DeleteRule_StillDeletesADownloadThatIsAlreadyStopped()
+    {
+        // Arrange: Deluge and Transmission list paused but finished torrents as seeding
+        RecordingDownloadService downloadService = SetupSeedingRuleRun(
+            SeedingRuleAction.Delete,
+            CreateMockTorrentItem(
+                "paused_hash", "Paused.Movie.2024", category: "completed", ratio: 2.0, seedingHours: 10, isStopped: true));
+
+        DownloadCleaner sut = CreateSut();
+
+        // Act
+        Task executeTask = sut.ExecuteAsync();
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
+
+        // Assert
+        downloadService.DeletedHashes.ShouldBe(["paused_hash"]);
+        downloadService.StoppedHashes.ShouldBeEmpty();
+
+        List<AppEvent> events = await _fixture.EventsContext.Events.ToListAsync();
+        events.ShouldHaveSingleItem().EventType.ShouldBe(EventType.DownloadCleaned);
+    }
+
+    [Fact]
+    public async Task UnknownRuleAction_LeavesTheDownloadAlone()
+    {
+        // Arrange
+        RecordingDownloadService downloadService = SetupSeedingRuleRun(
+            SeedingRuleAction.Delete,
+            CreateMockTorrentItem("future_hash", "Future.Movie.2024", category: "completed", ratio: 2.0, seedingHours: 10));
+
+        // Only a newer version can write an action this build does not know.
+        await _fixture.DataContext.Database.ExecuteSqlRawAsync(
+            """UPDATE "QBitSeedingRules" SET "Action" = 'fromthefuture'""");
+
+        DownloadCleaner sut = CreateSut();
+
+        // Act
+        Task executeTask = sut.ExecuteAsync();
+        await _fixture.TimeProvider.AdvanceUntilCompleted(executeTask);
+
+        // Assert
+        downloadService.DeletedHashes.ShouldBeEmpty();
+        downloadService.StoppedHashes.ShouldBeEmpty();
+
+        List<AppEvent> events = await _fixture.EventsContext.Events.ToListAsync();
+        events.ShouldBeEmpty();
+    }
+
+    /// <summary>
+    /// Seeds a client with one seeding rule and a recording client over the given torrents.
+    /// The cleanup loop itself runs, rather than a mocked service.
+    /// </summary>
+    private RecordingDownloadService SetupSeedingRuleRun(SeedingRuleAction action, params ITorrentItemWrapper[] torrents)
+    {
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        DownloadClientConfig downloadClient = TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+        TestDataContextFactory.AddSeedingRule(_fixture.DataContext, action: action);
+
+        RecordingDownloadService downloadService = new(downloadClient, torrents.ToList());
+
+        _fixture.DryRunInterceptor
+            .InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .ReturnsForAnyArgs(ci => ci.ArgAt<Func<Task>>(0).Invoke());
+
+        _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(downloadService);
+
+        // No arr-managed downloads
+        _fixture.SetupArrQueueReader();
+
+        return downloadService;
+    }
+
+    /// <summary>
+    /// Records the delete and stop calls the cleanup loop makes instead of sending them to a client.
+    /// </summary>
+    private sealed class RecordingDownloadService : ISeedingCleanupCapable
+    {
+        private readonly List<ITorrentItemWrapper> _seedingDownloads;
+
+        public RecordingDownloadService(DownloadClientConfig clientConfig, List<ITorrentItemWrapper> seedingDownloads)
+        {
+            ClientConfig = clientConfig;
+            _seedingDownloads = seedingDownloads;
+        }
+
+        public DownloadClientConfig ClientConfig { get; }
+
+        public List<string> DeletedHashes { get; } = [];
+
+        public List<string> StoppedHashes { get; } = [];
+
+        public Task LoginAsync() => Task.CompletedTask;
+
+        public Task<HealthCheckResult> HealthCheckAsync() => throw new NotSupportedException();
+
+        public Task DeleteDownload(IDownloadItem item, bool deleteSourceFiles)
+        {
+            DeletedHashes.Add(item.DownloadId);
+
+            return Task.CompletedTask;
+        }
+
+        public Task StopDownload(IDownloadItem item)
+        {
+            StoppedHashes.Add(item.DownloadId);
+
+            return Task.CompletedTask;
+        }
+
+        public Task<List<ITorrentItemWrapper>> GetSeedingDownloads() => Task.FromResult(_seedingDownloads);
+
+        public void Dispose()
+        {
+        }
+    }
+
+    private static ITorrentItemWrapper CreateMockTorrentItem(
+        string hash,
+        string name,
+        string? category = null,
+        double ratio = 0,
+        double seedingHours = 0,
+        bool isStopped = false)
     {
         var mock = Substitute.For<ITorrentItemWrapper>();
-        mock.Hash.Returns(hash);
+        mock.DownloadId.Returns(hash);
+        mock.IsHeldBy(Arg.Any<IReadOnlySet<string>>()).Returns(call => call.Arg<IReadOnlySet<string>>().Contains(hash));
         mock.Name.Returns(name);
         mock.Category.Returns(category);
+        mock.Ratio.Returns(ratio);
+        mock.SeedingTimeSeconds.Returns((long)TimeSpan.FromHours(seedingHours).TotalSeconds);
+        mock.IsStopped.Returns(isStopped);
         mock.IsIgnored(Arg.Any<List<string>>()).Returns(ci =>
         {
             var ignoredList = ci.Arg<List<string>>();

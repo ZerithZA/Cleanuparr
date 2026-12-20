@@ -1,58 +1,102 @@
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
+using Cleanuparr.Domain.Entities.Sabnzbd;
 using Cleanuparr.Domain.Enums;
-using Cleanuparr.Infrastructure.Features.Context;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
 
 public partial class SabnzbdService
 {
+    /// <summary>
+    /// SABnzbd has no way to stop fetching individual files before a job finishes - the whole NZB is already pulled
+    /// from Usenet by the time Cleanuparr can act. Instead, this scans a completed job's output files on disk and
+    /// deletes the ones that match the blocklist, reusing the same scanning engine every other client uses.
+    /// </summary>
     /// <inheritdoc/>
-    /// <remarks>
-    /// SABnzbd has no per-file "skip priority" like qBittorrent, so individual unwanted files
-    /// inside an NZB job cannot be selectively excluded from the download. When the job's own
-    /// filename matches a blocklist pattern, the whole job is flagged for removal instead of
-    /// just the offending file(s).
-    /// </remarks>
-    public override async Task<BlockFilesResult> BlockUnwantedFilesAsync(string hash, IReadOnlyList<string> ignoredDownloads)
+    public async Task<FileBlockingLookup> FindForFileBlockingAsync(string downloadId, IReadOnlyList<string> ignoredDownloads)
     {
         BlockFilesResult result = new();
+        (SabnzbdQueueSlot? queueSlot, SabnzbdHistorySlot? historySlot) = await FindAsync(downloadId);
 
-        SabnzbdItemWrapper? torrent = await FindItemAsync(hash);
-
-        if (torrent is null)
+        if (queueSlot is null && historySlot is null)
         {
-            _logger.LogDebug("failed to find job {hash} in the {name} download client", hash, _downloadClientConfig.Name);
-            return result;
+            _logger.LogDebug("Failed to find download {DownloadId} in the {Name} download client", downloadId, _downloadClientConfig.Name);
+            return new DecidedFileBlocking(result);
         }
 
-        result.IsPrivate = false;
+        // Still downloading, or finished but not successfully: nothing to scan yet, but it IS in this
+        // client, so report Found so the caller doesn't log a false "not found in any client" warning.
+        if (historySlot is not { Status: "Completed" } || string.IsNullOrEmpty(historySlot.Storage))
+        {
+            result.Found = true;
+            result.IsPrivate = false;
+            result.Item = queueSlot is not null
+                ? new SabnzbdItemWrapper(queueSlot)
+                : new SabnzbdItemWrapper(historySlot!);
+            SetDownloadClientContext();
+            _logger.LogDebug("skip | download is not a completed SABnzbd history item | {DownloadId}", downloadId);
+            return new DecidedFileBlocking(result);
+        }
+
+        SabnzbdItemWrapper torrent = new(historySlot);
         result.Found = true;
-        result.Torrent = torrent;
+        result.IsPrivate = false;
+        result.Item = torrent;
         SetDownloadClientContext();
 
-        if (torrent.IsIgnored(ignoredDownloads))
+        if (ignoredDownloads.Count > 0 && torrent.IsIgnored(ignoredDownloads))
         {
-            _logger.LogInformation("skip | download is ignored | {name}", torrent.Name);
-            return result;
+            _logger.LogInformation("skip | download is ignored | {Name}", torrent.Name);
+            return new DecidedFileBlocking(result);
         }
 
-        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        BlocklistType blocklistType = _blocklistProvider.GetBlocklistType(instanceType);
-        ConcurrentBag<string> patterns = _blocklistProvider.GetPatterns(instanceType);
-        ConcurrentBag<Regex> regexes = _blocklistProvider.GetRegexes(instanceType);
+        string storagePath = RemapAndTrim(historySlot.Storage);
+        string[] files;
 
-        if (_filenameEvaluator.IsValid(torrent.Name, blocklistType, patterns, regexes))
+        if (File.Exists(storagePath))
         {
-            _logger.LogTrace("File is valid | {file}", torrent.Name);
-            return result;
+            files = [storagePath];
+        }
+        else if (Directory.Exists(storagePath))
+        {
+            files = Directory.GetFiles(storagePath, "*", SearchOption.AllDirectories);
+        }
+        else
+        {
+            _logger.LogDebug("skip files check | storage not found | {Name}", torrent.Name);
+            return new DecidedFileBlocking(result);
         }
 
-        _logger.LogInformation("unwanted file found | {file}", torrent.Name);
-        result.ShouldRemove = true;
-        result.DeleteReason = DeleteReason.AtLeastOneFileBlocked;
+        if (files.Length is 0)
+        {
+            _logger.LogDebug("skip files check | no files found | {Name}", torrent.Name);
+            return new DecidedFileBlocking(result);
+        }
 
-        return result;
+        return new SabnzbdScanFileBlocking(result, downloadId, torrent.Name, files);
+    }
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<BlockableFile>?> GetBlockableFilesAsync(ScanFileBlocking scan)
+    {
+        string[] files = ((SabnzbdScanFileBlocking)scan).Files;
+
+        IReadOnlyList<BlockableFile> blockableFiles = files
+            .Select((file, index) => new BlockableFile(index, Path.GetFileName(file), file, FileBlockAction.CheckBlocklist))
+            .ToList();
+
+        return Task.FromResult<IReadOnlyList<BlockableFile>?>(blockableFiles);
+    }
+
+    /// <inheritdoc/>
+    public Task MarkFilesAsSkippedAsync(ScanFileBlocking scan, IReadOnlyList<int> indices, DeleteReason reason)
+    {
+        string[] files = ((SabnzbdScanFileBlocking)scan).Files;
+
+        foreach (int index in indices)
+        {
+            TryDeleteFiles(files[index], failOnNotFound: false);
+        }
+
+        return Task.CompletedTask;
     }
 }

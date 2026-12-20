@@ -8,13 +8,11 @@ import { BlacklistSyncConfig } from '@shared/models/blacklist-sync-config.model'
 import { BlacklistSyncComponent } from './blacklist-sync.component';
 
 const CONFIG: BlacklistSyncConfig = {
-  id: 'cfg-1',
   enabled: true,
   blacklistPath: 'https://example.com/blacklist.txt',
 };
 
 const CONFIG_WITHOUT_PATH: BlacklistSyncConfig = {
-  id: 'cfg-2',
   enabled: false,
 };
 
@@ -38,8 +36,10 @@ describe('BlacklistSyncComponent', () => {
     TestBed.inject(ToastService).clear();
   });
 
-  function setup(config: BlacklistSyncConfig = CONFIG): Setup {
-    const api = createApi(config);
+  function setup(config: BlacklistSyncConfig = CONFIG, api?: ReturnType<typeof createApi>): Setup {
+    if (!api) {
+      api = createApi(config);
+    }
 
     TestBed.configureTestingModule({
       providers: [provideHttpClient(), { provide: BlacklistSyncApi, useValue: api }],
@@ -93,7 +93,7 @@ describe('BlacklistSyncComponent', () => {
     expect(component.hasErrors()).toBe(false);
   });
 
-  it('turns dirty after an edit, saves the loaded id and goes clean again', () => {
+  it('turns dirty after an edit, saves and goes clean again', () => {
     const { fixture, component, api } = setup();
 
     component.bsForm.blacklistPath().value.set('/config/custom');
@@ -105,8 +105,7 @@ describe('BlacklistSyncComponent', () => {
     fixture.detectChanges();
 
     expect(api.updateConfig).toHaveBeenCalledWith({
-      id: 'cfg-1',
-      enabled: true,
+          enabled: true,
       blacklistPath: '/config/custom',
     });
     expect(component.dirty()).toBe(false);
@@ -121,8 +120,7 @@ describe('BlacklistSyncComponent', () => {
     fixture.detectChanges();
 
     expect(api.updateConfig).toHaveBeenCalledWith({
-      id: 'cfg-2',
-      enabled: false,
+          enabled: false,
       blacklistPath: undefined,
     });
   });
@@ -152,6 +150,27 @@ describe('BlacklistSyncComponent', () => {
     component.save();
     fixture.detectChanges();
 
-    expect(toast.toasts().at(-1)?.message).toBe('Failed to save blacklist sync settings');
+    expect(toast.toasts().at(-1)?.message).toBe('Internal Server Error');
+  });
+
+  it('shows the load error and recovers on retry', () => {
+    const api = {
+      getConfig: vi.fn()
+        .mockReturnValueOnce(throwError(() => new Error('offline')))
+        .mockReturnValue(of(CONFIG)),
+      updateConfig: vi.fn(() => of(undefined)),
+    };
+    const { fixture, component, toast } = setup(CONFIG, api);
+
+    expect(component.loadError()).toBe(true);
+    expect(toast.toasts().at(-1)?.message).toBe('Failed to load blacklist sync settings: offline');
+    expect(fixture.nativeElement.textContent).toContain('Could not connect');
+
+    component.retry();
+    fixture.detectChanges();
+
+    expect(component.loadError()).toBe(false);
+    expect(component.bsForm.enabled().value()).toBe(true);
+    expect(api.getConfig).toHaveBeenCalledTimes(2);
   });
 });

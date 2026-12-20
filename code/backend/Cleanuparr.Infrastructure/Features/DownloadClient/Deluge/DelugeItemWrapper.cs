@@ -25,7 +25,7 @@ public sealed class DelugeItemWrapper : ITorrentItemWrapper
             .AsReadOnly());
     }
 
-    public string Hash => Info.Hash ?? string.Empty;
+    public string DownloadId => Info.Hash ?? string.Empty;
     
     public string Name => Info.Name ?? string.Empty;
 
@@ -45,6 +45,14 @@ public sealed class DelugeItemWrapper : ITorrentItemWrapper
 
     /// <inheritdoc/>
     public int? SeederCount => Info.TotalSeeds;
+
+    /// <inheritdoc/>
+    /// <remarks>Deluge exposes no per-tracker announce result: <c>tracker_status</c> is one free-form string for the whole torrent, and the status key on <c>trackers</c> is a snapshot frozen when the torrent was added.</remarks>
+    public TrackerHealth TrackerHealth => TrackerHealth.Unsupported;
+
+    /// <inheritdoc/>
+    /// <remarks>The requested Deluge status fields carry no added time; always returns <see langword="null"/>.</remarks>
+    public DateTimeOffset? AddedOn => null;
 
     /// <summary>
     /// The number of seconds that the download needs to finish.
@@ -69,6 +77,8 @@ public sealed class DelugeItemWrapper : ITorrentItemWrapper
 
     public IReadOnlyList<string> Tags => Array.Empty<string>();
 
+    public bool IsStopped => Info.State is DelugeState.Paused;
+
     public bool IsDownloading() => Info is { State: DelugeState.Downloading };
 
     /// <summary>
@@ -77,6 +87,12 @@ public sealed class DelugeItemWrapper : ITorrentItemWrapper
     /// <remarks>
     /// A negative eta shows an unknown time, and it is not a stalled download.
     /// </remarks>
+    public bool IsErrored() => Info.State is DelugeState.Error;
+
+    /// <inheritdoc/>
+    /// <remarks>The requested Deluge status fields carry no error text; always returns <see langword="null"/>.</remarks>
+    public string? ErrorMessage => null;
+
     public bool IsStalled() => Info is { State: DelugeState.Downloading, DownloadSpeed: <= 0, Eta: 0 };
 
     public bool IsIgnored(IReadOnlyList<string> ignoredDownloads)
@@ -88,7 +104,7 @@ public sealed class DelugeItemWrapper : ITorrentItemWrapper
         
         foreach (string pattern in ignoredDownloads)
         {
-            if (Hash?.Equals(pattern, StringComparison.InvariantCultureIgnoreCase) is true)
+            if (DownloadId?.Equals(pattern, StringComparison.InvariantCultureIgnoreCase) is true)
             {
                 return true;
             }

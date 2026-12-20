@@ -1,7 +1,5 @@
 using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Entities.RTorrent.Response;
-using Cleanuparr.Infrastructure.Features.Context;
-using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
 using Cleanuparr.Shared.Helpers;
 using Microsoft.Extensions.Logging;
 
@@ -9,35 +7,44 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
 
 public partial class RTorrentService
 {
-    public override async Task<List<ITorrentItemWrapper>> GetSeedingDownloads()
+    /// <inheritdoc/>
+    public async Task<List<ITorrentItemWrapper>> GetSeedingDownloads()
     {
         var downloads = await _client.GetAllTorrentsAsync();
 
-        return downloads
+        var result = new List<ITorrentItemWrapper>();
+        foreach (var torrent in downloads
             .Where(x => !string.IsNullOrEmpty(x.Hash))
-            // Seeding: complete=1 (finished) and state=1 (started)
-            .Where(x => x is { Complete: 1, State: 1 })
-            .Select(ITorrentItemWrapper (x) => new RTorrentItemWrapper(x))
-            .ToList();
+            .Where(x => x.Complete == 1))
+        {
+            var trackers = await _client.GetTrackersAsync(torrent.Hash);
+            result.Add(new RTorrentItemWrapper(torrent, trackers, _timeProvider, _downloadClientConfig.UseFloodTags));
+        }
+
+        return result;
     }
 
     /// <inheritdoc/>
-    public override async Task<List<ITorrentItemWrapper>> GetAllTorrentsLite()
+    public async Task<List<IDownloadItem>> GetAllDownloadsLite()
     {
-        var downloads = await _client.GetAllTorrentsAsync();
+        List<RTorrentTorrent> downloads = await _client.GetAllTorrentsAsync();
 
-        return downloads
+        List<IDownloadItem> torrents = downloads
             .Where(x => !string.IsNullOrEmpty(x.Hash))
-            .Select(ITorrentItemWrapper (x) => new RTorrentItemWrapper(x))
+            .Select(IDownloadItem (x) => new RTorrentItemWrapper(x, null, _timeProvider, _downloadClientConfig.UseFloodTags))
             .ToList();
+
+        ThrowIfTorrentListCollapsed(downloads.Count, torrents.Count);
+
+        return torrents;
     }
 
     /// <inheritdoc/>
-    public override Task<IReadOnlyList<string>> GetClaimedPathsAsync(IReadOnlyList<ITorrentItemWrapper> torrents)
+    public Task<IReadOnlyList<string>> GetClientClaimedPathsAsync(IReadOnlyList<IDownloadItem> downloads)
     {
         HashSet<string> claimed = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (ITorrentItemWrapper torrent in torrents)
+        foreach (IDownloadItem torrent in downloads)
         {
             if (torrent is not RTorrentItemWrapper wrapper)
             {
@@ -58,138 +65,111 @@ public partial class RTorrentService
         return Task.FromResult<IReadOnlyList<string>>(claimed.ToList());
     }
 
-    public override List<ITorrentItemWrapper>? FilterDownloadsToBeCleanedAsync(List<ITorrentItemWrapper>? downloads, List<ISeedingRule> seedingRules) =>
-        downloads
-            ?.Where(x => seedingRules.Any(rule => rule.Categories.Any(cat => cat.Equals(x.Category, StringComparison.OrdinalIgnoreCase))))
-            .ToList();
+    /// <inheritdoc/>
+    public override async Task DeleteDownload(IDownloadItem item, bool deleteSourceFiles)
+    {
+        string hash = item.DownloadId.ToUpperInvariant();
 
-    public override List<ITorrentItemWrapper>? FilterDownloadsToChangeCategoryAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig) =>
-        downloads
-            ?.Where(x => !string.IsNullOrEmpty(x.Hash))
-            .Where(x => unlinkedConfig.Categories.Any(cat => cat.Equals(x.Category, StringComparison.InvariantCultureIgnoreCase)))
-            .ToList();
+        if (!deleteSourceFiles)
+        {
+            await _client.DeleteTorrentAsync(hash);
+            return;
+        }
+
+        if (string.IsNullOrEmpty(item.SavePath))
+        {
+            throw new IOException($"rTorrent reported no data path, cannot delete files | {item.Name}");
+        }
+
+        // rTorrent keeps files open while a torrent is active, so stop it before deleting them.
+        await _client.StopTorrentAsync(hash);
+
+        string savePath = PathHelper.NormalizeAndRemap(
+            item.SavePath,
+            _downloadClientConfig.DownloadDirectorySource,
+            _downloadClientConfig.DownloadDirectoryTarget);
+
+        if (!TryDeleteFiles(savePath, failOnNotFound: false))
+        {
+            throw new IOException($"failed to delete rTorrent files | {item.Name}");
+        }
+
+        await _client.DeleteTorrentAsync(hash);
+    }
 
     /// <inheritdoc/>
-    public override async Task DeleteDownload(ITorrentItemWrapper torrent, bool deleteSourceFiles)
+    /// <inheritdoc/>
+    public async Task StopDownload(IDownloadItem item)
     {
-        string hash = torrent.Hash.ToUpperInvariant();
-        await _client.DeleteTorrentAsync(hash);
-
-        if (deleteSourceFiles)
-        {
-            if (!TryDeleteFiles(torrent.SavePath, true))
-            {
-                _logger.LogWarning("Failed to delete files | {name}", torrent.Name);
-            }
-        }
+        string hash = item.DownloadId.ToUpperInvariant();
+        await _client.StopTorrentAsync(hash);
     }
 
     /// <summary>
     /// rTorrent doesn't have native category management. Labels are stored in d.custom1
     /// and are created implicitly when set. This is a no-op.
     /// </summary>
-    public override Task CreateCategoryAsync(string name)
+    /// <inheritdoc/>
+    public Task CreateCategoryAsync(string name)
     {
         return Task.CompletedTask;
     }
 
-    public override async Task ChangeCategoryForNoHardLinksAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig)
+    /// <inheritdoc/>
+    public async Task<IEnumerable<(string FilePath, HardLinkScanAction Action)>?> GetHardLinkScanItemsAsync(ITorrentItemWrapper torrent)
     {
-        if (downloads?.Count is null or 0)
+        RTorrentItemWrapper rTorrent = (RTorrentItemWrapper)torrent;
+        List<RTorrentFile> files;
+
+        try
         {
-            return;
+            files = await _client.GetTorrentFilesAsync(rTorrent.DownloadId);
+        }
+        catch (Exception exception)
+        {
+            _logger.LogDebug(exception, "failed to find torrent files for {Name}", rTorrent.Name);
+            return null;
         }
 
-        foreach (RTorrentItemWrapper torrent in downloads.Cast<RTorrentItemWrapper>())
+        List<(string FilePath, HardLinkScanAction Action)> scanItems = [];
+
+        foreach (RTorrentFile file in files)
         {
-            if (string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.Name) || string.IsNullOrEmpty(torrent.Category))
-            {
-                continue;
-            }
+            string filePath = PathHelper.NormalizeAndRemap(
+                Path.Combine(rTorrent.Info.Directory ?? rTorrent.Info.BasePath ?? "", file.Path),
+                _downloadClientConfig.DownloadDirectorySource,
+                _downloadClientConfig.DownloadDirectoryTarget);
 
-            ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-            ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-            SetDownloadClientContext();
-
-            List<RTorrentFile> files;
-            try
-            {
-                files = await _client.GetTorrentFilesAsync(torrent.Hash);
-            }
-            catch (Exception exception)
-            {
-                _logger.LogDebug(exception, "failed to find torrent files for {name}", torrent.Name);
-                continue;
-            }
-
-            bool hasHardlinks = false;
-            bool hasErrors = false;
-
-            foreach (var file in files)
-            {
-                string filePath = PathHelper.NormalizeAndRemap(
-                    Path.Combine(torrent.Info.Directory ?? torrent.Info.BasePath ?? "", file.Path),
-                    _downloadClientConfig.DownloadDirectorySource,
-                    _downloadClientConfig.DownloadDirectoryTarget);
-
-                if (file.Priority <= 0)
-                {
-                    _logger.LogDebug("skip | file is not downloaded | {file}", filePath);
-                    continue;
-                }
-
-                long hardlinkCount = _hardLinkFileService
-                    .GetHardLinkCount(filePath, unlinkedConfig.IgnoredRootDirs.Count > 0);
-
-                if (hardlinkCount < 0)
-                {
-                    _logger.LogError("skip | file does not exist or insufficient permissions | {file}", filePath);
-                    hasErrors = true;
-                    continue;
-                }
-
-                if (hardlinkCount > 0)
-                {
-                    hasHardlinks = true;
-                    break;
-                }
-            }
-
-            if (hasErrors)
-            {
-                continue;
-            }
-
-            if (hasHardlinks)
-            {
-                _logger.LogDebug("skip | download has hardlinks | {name}", torrent.Name);
-                continue;
-            }
-
-            await _dryRunInterceptor.InterceptAsync(() => ChangeLabel(torrent.Hash, unlinkedConfig.TargetCategory));
-
-            _logger.LogInformation("category changed for {name}", torrent.Name);
-
-            await _eventPublisher.PublishCategoryChanged(torrent.Category, unlinkedConfig.TargetCategory);
-
-            torrent.Category = unlinkedConfig.TargetCategory;
+            scanItems.Add((filePath, file.Priority <= 0
+                ? HardLinkScanAction.SkipUnwanted
+                : HardLinkScanAction.CheckHardLinks));
         }
+
+        return scanItems;
     }
 
     /// <inheritdoc/>
-    public override async Task ChangeTorrentCategoryAsync(ITorrentItemWrapper torrent, string targetCategory, bool useTag)
+    public bool UsesFloodTags => _downloadClientConfig.UseFloodTags;
+
+    /// <inheritdoc/>
+    public async Task ChangeCategoryInClientAsync(ITorrentItemWrapper torrent, string targetCategory, bool useTag)
     {
-        ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-        ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-        SetDownloadClientContext();
+        if (!_downloadClientConfig.UseFloodTags)
+        {
+            await ChangeLabel(torrent.DownloadId, targetCategory);
+            return;
+        }
 
-        string currentCategory = torrent.Category ?? string.Empty;
+        string? label = await _client.GetLabelAsync(torrent.DownloadId);
+        string? updatedLabel = FloodTags.Append(label, targetCategory);
 
-        await _dryRunInterceptor.InterceptAsync(() => ChangeLabel(torrent.Hash, targetCategory));
+        if (updatedLabel is not null)
+        {
+            await ChangeLabel(torrent.DownloadId, updatedLabel);
+        }
 
-        await _eventPublisher.PublishCategoryChanged(currentCategory, targetCategory);
-
-        torrent.Category = targetCategory;
+        // Later cleanup steps in this run reuse the wrapper, so it must hold the label now in the client.
+        torrent.Category = updatedLabel ?? label;
     }
 
     protected virtual async Task ChangeLabel(string hash, string newLabel)

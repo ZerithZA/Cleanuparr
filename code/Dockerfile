@@ -18,18 +18,12 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ARG TARGETARCH
 ARG VERSION=0.0.1
-ARG PACKAGES_USERNAME
-ARG PACKAGES_PAT
 WORKDIR /app
 EXPOSE 11011
 
 # Copy source code
 COPY backend/ ./backend/
 
-# Add NuGet source
-RUN dotnet nuget add source --username ${PACKAGES_USERNAME} --password ${PACKAGES_PAT} --store-password-in-clear-text --name Cleanuparr https://nuget.pkg.github.com/Cleanuparr/index.json
-
-# Restore and publish with cache mount
 RUN --mount=type=cache,target=/root/.nuget/packages,sharing=locked \
     dotnet restore ./backend/Cleanuparr.Api/Cleanuparr.Api.csproj -a $TARGETARCH && \
     dotnet publish ./backend/Cleanuparr.Api/Cleanuparr.Api.csproj \
@@ -57,7 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 ENV VIRTUAL_ENV=/opt/apprise-venv
 RUN python3 -m venv $VIRTUAL_ENV
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
-RUN pip install --no-cache-dir apprise==1.9.6
+RUN pip install --no-cache-dir apprise==2.1.0
 
 ENV PUID=1000 \
     PGID=1000 \

@@ -3,9 +3,13 @@ using System.Linq;
 
 using Cleanuparr.Api.Extensions;
 using Cleanuparr.Api.Features.DownloadClient.Contracts.Requests;
+using Cleanuparr.Api.Features.DownloadClient.Contracts.Responses;
+using Cleanuparr.Domain.Enums;
+using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Http.DynamicHttpClientSystem;
 using Cleanuparr.Persistence;
+using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Shared.Helpers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -41,13 +45,15 @@ public sealed class DownloadClientController : ControllerBase
         await DataContext.Lock.WaitAsync();
         try
         {
-            var clients = await _dataContext.DownloadClients
+            List<DownloadClientConfig> clientConfigs = await _dataContext.DownloadClients
                 .AsNoTracking()
                 .ToListAsync();
 
-            clients = clients
+            List<DownloadClientConfigResponse> clients = clientConfigs
+                .Where(c => !EnumSentinel.IsUnknown(c.TypeName) && !EnumSentinel.IsUnknown(c.Type))
                 .OrderBy(c => c.TypeName)
                 .ThenBy(c => c.Name)
+                .Select(DownloadClientConfigResponse.From)
                 .ToList();
 
             return Ok(new { clients });
@@ -72,7 +78,7 @@ public sealed class DownloadClientController : ControllerBase
             _dataContext.DownloadClients.Add(clientConfig);
             await _dataContext.SaveChangesAsync();
 
-            return CreatedAtAction(nameof(GetDownloadClientConfig), new { id = clientConfig.Id }, clientConfig);
+            return CreatedAtAction(nameof(GetDownloadClientConfig), new { id = clientConfig.Id }, DownloadClientConfigResponse.From(clientConfig));
         }
         finally
         {
@@ -96,13 +102,21 @@ public sealed class DownloadClientController : ControllerBase
                 return this.ProblemResult(StatusCodes.Status404NotFound, $"Download client with ID {id} not found");
             }
 
+            if (updatedClient.TypeName != existingClient.TypeName)
+            {
+                throw new CustomValidationException("Download client type cannot be changed");
+            }
+
             var clientToPersist = updatedClient.ApplyTo(existingClient);
             clientToPersist.Validate();
 
             _dataContext.Entry(existingClient).CurrentValues.SetValues(clientToPersist);
             await _dataContext.SaveChangesAsync();
 
-            return Ok(clientToPersist);
+            // Otherwise the cached handler keeps the old HTTP auth and URL.
+            _dynamicHttpClientFactory.UnregisterConfiguration($"DownloadClient_{id}");
+
+            return Ok(DownloadClientConfigResponse.From(clientToPersist));
         }
         finally
         {
@@ -140,6 +154,16 @@ public sealed class DownloadClientController : ControllerBase
         }
     }
 
+    [HttpGet("download_client/types")]
+    public IActionResult GetDownloadClientTypes()
+    {
+        List<DownloadClientTypeResponse> types = EnumSentinel.SelectableValues<DownloadClientTypeName>()
+            .Select(DownloadClientTypeResponse.From)
+            .ToList();
+
+        return Ok(new { types });
+    }
+
     [HttpPost("download_client/test")]
     public async Task<IActionResult> TestDownloadClient([FromBody] TestDownloadClientRequest request)
     {
@@ -149,8 +173,9 @@ public sealed class DownloadClientController : ControllerBase
 
             string? resolvedPassword = null;
             string? resolvedApiKey = null;
+            string? resolvedHttpAuthPassword = null;
 
-            if ((request.Password.IsPlaceholder() || request.ApiKey.IsPlaceholder()) && request.ClientId.HasValue)
+            if ((request.Password.IsPlaceholder() || request.ApiKey.IsPlaceholder() || request.HttpAuthPassword.IsPlaceholder()) && request.ClientId.HasValue)
             {
                 var existingClient = await _dataContext.DownloadClients
                     .AsNoTracking()
@@ -161,18 +186,12 @@ public sealed class DownloadClientController : ControllerBase
                     return this.ProblemResult(StatusCodes.Status404NotFound, $"Download client with ID {request.ClientId.Value} not found");
                 }
 
-                if (request.Password.IsPlaceholder())
-                {
-                    resolvedPassword = existingClient.Password;
-                }
-
-                if (request.ApiKey.IsPlaceholder())
-                {
-                    resolvedApiKey = existingClient.ApiKey;
-                }
+                resolvedPassword = request.Password.IsPlaceholder() ? existingClient.Password : null;
+                resolvedApiKey = request.ApiKey.IsPlaceholder() ? existingClient.ApiKey : null;
+                resolvedHttpAuthPassword = request.HttpAuthPassword.IsPlaceholder() ? existingClient.HttpAuthPassword : null;
             }
 
-            var testConfig = request.ToTestConfig(resolvedPassword, resolvedApiKey);
+            var testConfig = request.ToTestConfig(resolvedPassword, resolvedApiKey, resolvedHttpAuthPassword);
             using var downloadService = _downloadServiceFactory.GetDownloadService(testConfig);
             var healthResult = await downloadService.HealthCheckAsync();
 

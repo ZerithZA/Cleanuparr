@@ -1,10 +1,7 @@
-﻿using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Extensions;
-using Cleanuparr.Infrastructure.Features.Context;
-using Cleanuparr.Persistence.Models.Configuration.MalwareBlocker;
 using Microsoft.Extensions.Logging;
+using Transmission.API.RPC.Arguments;
 using Transmission.API.RPC.Entity;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Transmission;
@@ -12,107 +9,69 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.Transmission;
 public partial class TransmissionService
 {
     /// <inheritdoc/>
-    public override async Task<BlockFilesResult> BlockUnwantedFilesAsync(string hash, IReadOnlyList<string> ignoredDownloads)
+    public async Task<FileBlockingLookup> FindForFileBlockingAsync(string downloadId, IReadOnlyList<string> ignoredDownloads)
     {
-        TorrentInfo? download = await GetTorrentAsync(hash);
+        TorrentInfo? download = await GetTorrentAsync(downloadId);
         BlockFilesResult result = new();
 
-        if (download?.FileStats is null || download.FileStats.Length == 0)
+        if (download?.Name is null)
         {
-            _logger.LogDebug("failed to find torrent {hash} in the {name} download client", hash, _downloadClientConfig.Name);
-            return result;
-        }
-        
-        if (download.Files is null)
-        {
-            _logger.LogDebug("torrent {hash} has no files", hash);
-            return result;
-        }
-        
-        if (ignoredDownloads.Count > 0 && download.ShouldIgnore(ignoredDownloads))
-        {
-            _logger.LogDebug("skip | download is ignored | {name}", download.Name);
-            return result;
+            _logger.LogDebug("Failed to find torrent {DownloadId} in the {Name} download client", downloadId, _downloadClientConfig.Name);
+            return new DecidedFileBlocking(result);
         }
 
-        bool isPrivate = download.IsPrivate ?? false;
-        result.IsPrivate = isPrivate;
+        result.IsPrivate = download.IsPrivate ?? false;
         result.Found = true;
-        result.Torrent = new TransmissionItemWrapper(download);
+        result.Item = new TransmissionItemWrapper(download);
         SetDownloadClientContext();
 
-        var malwareBlockerConfig = ContextProvider.Get<ContentBlockerConfig>();
-        
-        if (malwareBlockerConfig.IgnorePrivate && isPrivate)
+        if (ignoredDownloads.Count > 0 && download.ShouldIgnore(ignoredDownloads))
         {
-            // ignore private trackers
-            _logger.LogDebug("skip files check | download is private | {name}", download.Name);
-            return result;
+            _logger.LogInformation("skip | download is ignored | {Name}", download.Name);
+            return new DecidedFileBlocking(result);
         }
 
-        List<long> unwantedFiles = [];
-        long totalFiles = 0;
-        long totalUnwantedFiles = 0;
-        
-        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        BlocklistType blocklistType = _blocklistProvider.GetBlocklistType(instanceType);
-        ConcurrentBag<string> patterns = _blocklistProvider.GetPatterns(instanceType);
-        ConcurrentBag<Regex> regexes = _blocklistProvider.GetRegexes(instanceType);
+        return new TransmissionScanFileBlocking(result, downloadId, download.Name, download);
+    }
+
+    /// <inheritdoc/>
+    public Task<IReadOnlyList<BlockableFile>?> GetBlockableFilesAsync(ScanFileBlocking scan)
+    {
+        TorrentInfo download = ((TransmissionScanFileBlocking)scan).Download;
+
+        if (download.Files is null || download.Files.Length == 0 || download.FileStats is null || download.FileStats.Length == 0)
+        {
+            _logger.LogDebug("skip files check | no files found | {Name}", scan.Name);
+            return Task.FromResult<IReadOnlyList<BlockableFile>?>(null);
+        }
+
+        List<BlockableFile> files = [];
 
         for (int i = 0; i < download.Files.Length; i++)
         {
             if (download.FileStats?[i].Wanted == null)
             {
-                _logger.LogTrace("Skipping file with no stats | {file}", download.Files[i].Name);
+                _logger.LogTrace("Skipping file with no stats | {File}", download.Files[i].Name);
                 continue;
             }
 
-            totalFiles++;
-
-            if (!download.FileStats[i].Wanted.Value)
-            {
-                _logger.LogTrace("File is already skipped | {file}", download.Files[i].Name);
-                totalUnwantedFiles++;
-                continue;
-            }
-
-            if (_filenameEvaluator.IsValid(download.Files[i].Name, blocklistType, patterns, regexes))
-            {
-                _logger.LogTrace("File is valid | {file}", download.Files[i].Name);
-                continue;
-            }
-            
-            _logger.LogInformation("unwanted file found | {file}", download.Files[i].Name);
-
-            if (malwareBlockerConfig.DeleteIfAnyFileBlocked)
-            {
-                _logger.LogDebug("at least one file is blocked for {name}", download.Name);
-                result.ShouldRemove = true;
-                result.DeleteReason = DeleteReason.AtLeastOneFileBlocked;
-                return result;
-            }
-
-            unwantedFiles.Add(i);
-            totalUnwantedFiles++;
+            files.Add(new BlockableFile(i, download.Files[i].Name!, download.Files[i].Name!, download.FileStats[i].Wanted!.Value
+                ? FileBlockAction.CheckBlocklist
+                : FileBlockAction.AlreadySkipped));
         }
 
-        if (unwantedFiles.Count is 0)
+        return Task.FromResult<IReadOnlyList<BlockableFile>?>(files);
+    }
+
+    /// <inheritdoc/>
+    public async Task MarkFilesAsSkippedAsync(ScanFileBlocking scan, IReadOnlyList<int> indices, DeleteReason reason)
+    {
+        TorrentInfo download = ((TransmissionScanFileBlocking)scan).Download;
+
+        await _client.TorrentSetAsync(new TorrentSettings
         {
-            _logger.LogDebug("No unwanted files found for {name}", download.Name);
-            return result;
-        }
-
-        if (totalUnwantedFiles == totalFiles)
-        {
-            _logger.LogDebug("All files are blocked for {name}", download.Name);
-            result.ShouldRemove = true;
-            result.DeleteReason = DeleteReason.AllFilesBlocked;
-        }
-        
-        _logger.LogDebug("Marking {count} unwanted files as skipped for {name}", totalUnwantedFiles, download.Name);
-
-        await _dryRunInterceptor.InterceptAsync(() => SetUnwantedFiles(download.Id, unwantedFiles.ToArray()));
-
-        return result;
+            Ids = [download.Id],
+            FilesUnwanted = indices.Select(i => (long)i).ToArray(),
+        });
     }
 }
