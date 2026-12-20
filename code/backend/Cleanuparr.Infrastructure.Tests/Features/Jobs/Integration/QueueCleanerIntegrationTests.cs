@@ -44,13 +44,15 @@ public class QueueCleanerIntegrationTests : IDisposable
             Substitute.For<ILogger<QueueCleanerJob>>(),
             _fixture.DataContext,
             _fixture.Cache,
-            _fixture.MessageBus,
+            _fixture.RemovalQueue.Writer,
             _fixture.ArrClientFactory,
-            _fixture.ArrQueueIterator,
+            _fixture.ArrQueueReader,
             _fixture.DownloadServiceFactory,
             _fixture.EventPublisher,
             _fixture.DryRunInterceptor,
             connectivityChecker,
+            _fixture.ForceImportService,
+            _fixture.QueueCheckService,
             _fixture.LazyLibrarianServiceQC,
             _fixture.AiImportBudget);
     }
@@ -65,19 +67,19 @@ public class QueueCleanerIntegrationTests : IDisposable
 
         var record = CreateQueueRecord(movieId: 42);
 
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
-        mockDownloadService.ShouldRemoveFromArrQueueAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
-            .Returns(new DownloadCheckResult
+        mockDownloadService.FindQueueItemAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 ShouldRemove = true,
                 Found = true,
                 DeleteReason = DeleteReason.Stalled,
                 IsPrivate = false
-            });
+            }));
         _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<Cleanuparr.Persistence.Models.Configuration.DownloadClientConfig>())
             .Returns(mockDownloadService);
 
@@ -86,14 +88,14 @@ public class QueueCleanerIntegrationTests : IDisposable
         // Act
         await sut.ExecuteAsync();
 
-        // Assert Phase 1: IBus received a remove request
+        // Assert Phase 1: removal queue received a remove request
         var removeRequests = _fixture.GetCapturedRemoveRequests();
         removeRequests.Count.ShouldBe(1);
 
         // Process the captured messages through the real QueueItemRemover pipeline
         _fixture.ArrClient.DeleteQueueItemAsync(
             Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
-            .Returns(Task.CompletedTask);
+            .Returns(true);
 
         await _fixture.ProcessCapturedRemoveRequestsAsync();
 
@@ -162,7 +164,7 @@ public class QueueCleanerIntegrationTests : IDisposable
 
         var record = CreateQueueRecord(movieId: 99);
 
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.ShouldRemoveFromQueue(
@@ -170,13 +172,13 @@ public class QueueCleanerIntegrationTests : IDisposable
             .Returns(true);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
-        mockDownloadService.ShouldRemoveFromArrQueueAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
-            .Returns(new DownloadCheckResult
+        mockDownloadService.FindQueueItemAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 ShouldRemove = false,
                 Found = true,
                 IsPrivate = false
-            });
+            }));
         _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<Cleanuparr.Persistence.Models.Configuration.DownloadClientConfig>())
             .Returns(mockDownloadService);
 
@@ -190,7 +192,7 @@ public class QueueCleanerIntegrationTests : IDisposable
 
         _fixture.ArrClient.DeleteQueueItemAsync(
             Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
-            .Returns(Task.CompletedTask);
+            .Returns(true);
 
         await _fixture.ProcessCapturedRemoveRequestsAsync();
 
@@ -228,7 +230,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         generalConfig.IgnoredDownloads.Add("IGNORED_HASH_123");
         await _fixture.DataContext.SaveChangesAsync();
 
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
 
@@ -254,20 +256,20 @@ public class QueueCleanerIntegrationTests : IDisposable
 
         var record = CreateQueueRecord(movieId: 50);
 
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
-        mockDownloadService.ShouldRemoveFromArrQueueAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
-            .Returns(new DownloadCheckResult
+        mockDownloadService.FindQueueItemAsync(Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 ShouldRemove = true,
                 Found = true,
                 DeleteReason = DeleteReason.Stalled,
                 IsPrivate = true,
                 DeleteFromClient = false
-            });
+            }));
         _fixture.DownloadServiceFactory.GetDownloadService(Arg.Any<Cleanuparr.Persistence.Models.Configuration.DownloadClientConfig>())
             .Returns(mockDownloadService);
 
@@ -281,7 +283,7 @@ public class QueueCleanerIntegrationTests : IDisposable
 
         _fixture.ArrClient.DeleteQueueItemAsync(
             Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
-            .Returns(Task.CompletedTask);
+            .Returns(true);
 
         await _fixture.ProcessCapturedRemoveRequestsAsync();
 
@@ -363,7 +365,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         EnableAiImport();
 
         QueueRecord record = LoadRealFixtureRecord();
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.ShouldRemoveFromQueue(
@@ -391,7 +393,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         // AiImport.Enabled defaults to false — no EnableAiImport() call.
 
         QueueRecord record = LoadRealFixtureRecord();
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.ShouldRemoveFromQueue(
@@ -423,7 +425,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         EnableAiImport();
 
         QueueRecord record = LoadRealFixtureRecord();
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         // Unstubbed TryAiAssistedImportAsync auto-returns AiImportOutcome.Skipped (AC-41/AC-42).
@@ -454,7 +456,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         EnableAiImport();
 
         QueueRecord record = LoadRealFixtureRecord();
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.TryAiAssistedImportAsync(
@@ -500,7 +502,7 @@ public class QueueCleanerIntegrationTests : IDisposable
                 new TrackedDownloadStatusMessage { Title = "Edge Case Release", Messages = ["Unable to import automatically"] },
             ],
         };
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
 
@@ -536,7 +538,7 @@ public class QueueCleanerIntegrationTests : IDisposable
         QueueRecord record = System.Text.Json.JsonSerializer.Deserialize<QueueRecord>(
             json, Cleanuparr.Infrastructure.Json.CleanuparrJsonOptions.ExternalApiRead)!;
 
-        _fixture.SetupArrQueueIterator(record);
+        _fixture.SetupArrQueueReader(record);
         _fixture.ArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
         _fixture.ArrClient.ShouldRemoveFromQueue(

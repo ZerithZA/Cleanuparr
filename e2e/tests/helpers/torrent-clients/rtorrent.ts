@@ -69,6 +69,62 @@ export class RTorrentDriver implements TorrentClientDriver {
     void infoHash;
   }
 
+  /** Like addTorrent, but sets d.custom1 (Category) to `category`, not `name`. */
+  async addSeedingTorrent({ metainfo, savePath, category, name }: { metainfo: Buffer; savePath: string; category: string; name: string; infoHash: string }): Promise<void> {
+    await this.call('load.raw_start_verbose', [
+      '',
+      { type: 'base64', value: metainfo.toString('base64') },
+      `d.directory.set="${savePath}"`,
+      `d.custom1.set="${category}"`,
+    ]);
+    void name;
+  }
+
+  /** d.state: 0 = stopped, 1 = started. */
+  async getState(infoHash: string): Promise<number> {
+    return Number(await this.call('d.state', [infoHash.toUpperCase()]));
+  }
+
+  /** d.is_active: 0 when paused or stopped. */
+  async getIsActive(infoHash: string): Promise<number> {
+    return Number(await this.call('d.is_active', [infoHash.toUpperCase()]));
+  }
+
+  /** d.pause stops transfers but leaves d.state at 1. */
+  async pause(infoHash: string): Promise<void> {
+    await this.call('d.pause', [infoHash.toUpperCase()]);
+  }
+
+  /** d.stop then d.close, the pair ruTorrent's Stop button sends. */
+  async stopTorrent(infoHash: string): Promise<void> {
+    await this.call('d.stop', [infoHash.toUpperCase()]);
+    await this.call('d.close', [infoHash.toUpperCase()]);
+  }
+
+  async getIsOpen(infoHash: string): Promise<number> {
+    return Number(await this.call('d.is_open', [infoHash.toUpperCase()]));
+  }
+
+  /** d.complete: 1 once the hash check confirms all pieces are present. */
+  async getComplete(infoHash: string): Promise<number> {
+    return Number(await this.call('d.complete', [infoHash.toUpperCase()]));
+  }
+
+  /** d.custom1: the label/category field Cleanuparr reads as Category. */
+  async getLabel(infoHash: string): Promise<string> {
+    return String(await this.call('d.custom1', [infoHash.toUpperCase()]));
+  }
+
+  /** Sets d.custom1 over XML-RPC, so commas need no quoting in a load command. */
+  async setLabel(infoHash: string, value: string): Promise<void> {
+    await this.call('d.custom1.set', [infoHash.toUpperCase(), value]);
+  }
+
+  /** rTorrent reports d.state 0 for a stopped torrent and 1 for a started one. */
+  async isStopped(infoHash: string): Promise<boolean> {
+    return (await this.call('d.state', [infoHash.toUpperCase()])) === 0;
+  }
+
   async deleteTorrent(infoHash: string): Promise<void> {
     // d.erase removes the torrent from rTorrent's session without touching
     // the data on disk.
@@ -93,6 +149,12 @@ export class RTorrentDriver implements TorrentClientDriver {
       const arr = row as unknown[];
       return { hash: String(arr[0]).toLowerCase(), name: String(arr[1]) };
     });
+  }
+
+  async getFilePriorities(infoHash: string): Promise<number[]> {
+    const result = await this.call('f.multicall', [infoHash.toUpperCase(), '', 'f.priority=']);
+    if (!Array.isArray(result)) return [];
+    return result.map((row: unknown) => Number((row as unknown[])[0]));
   }
 }
 
@@ -158,7 +220,7 @@ function parseValue(xml: string): unknown {
     return out;
   }
   const scalar = xml.match(new RegExp(`<${type}>([\\s\\S]*?)<\\/${type}>`))?.[1] ?? '';
-  if (type === 'int' || type === 'i4') return Number(scalar);
+  if (type === 'int' || type === 'i4' || type === 'i8') return Number(scalar);
   if (type === 'boolean') return scalar === '1';
   if (type === 'double') return Number(scalar);
   return decodeXml(scalar);

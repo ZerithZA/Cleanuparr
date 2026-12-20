@@ -1,13 +1,20 @@
-import { test, expect } from '../fixtures/base';
+import { test, expect, TEST_CONFIG } from '../fixtures/base';
 import { indexerMock } from '../helpers/live-arr';
 import {
+  CHAPTARR,
+  LIDARR,
   RADARR,
   SONARR,
+  SPORTARR,
+  WHISPARR,
+  WHISPARR2,
   TRANSITION_TIMEOUT,
   TRIGGERED_SEARCH_TIMEOUT,
   arrangeInstance,
   firstSearchEvent,
+  isolateSportarrGrabbableEvent,
   resetLiveArrState,
+  restoreSportarrEvents,
   teardownInstances,
   triggerSeeker,
   waitForArrQueue,
@@ -32,6 +39,15 @@ const LIST_FALLBACK = 'Failed to list commands on';
 
 const TEST_TIMEOUT = TRIGGERED_SEARCH_TIMEOUT + TRANSITION_TIMEOUT + 120_000;
 
+const AUDIOBOOK_SKIP_TAG = 'e2e-grab-skip-audiobook';
+
+async function setChaptarrAudiobookTags(audiobookTags: number[]): Promise<void> {
+  const author = await CHAPTARR.arr.get<Record<string, unknown>>(`/api/v1/author/${CHAPTARR.itemId}`);
+  await CHAPTARR.arr.put(`/api/v1/author/${CHAPTARR.itemId}`, { ...author, audiobookTags });
+}
+
+const yearSceneIds = TEST_CONFIG.whisparr2Seed.yearSearch.scenes.map((scene) => scene.id);
+
 test.describe('Seeker grab on demand', () => {
   test.beforeEach(async () => {
     await resetLiveArrState();
@@ -39,18 +55,41 @@ test.describe('Seeker grab on demand', () => {
 
   test.afterEach(async ({ api }) => {
     await teardownInstances(api);
+    await setChaptarrAudiobookTags([]);
+    await restoreSportarrEvents();
+    await WHISPARR2.arr.put('/api/v3/episode/monitor', { episodeIds: yearSceneIds, monitored: true });
     await resetLiveArrState();
   });
 
-  for (const target of [SONARR, RADARR]) {
-    test(`records the real ${target.type} grab on the search event`, async ({ api }) => {
+  for (const target of [SONARR, RADARR, WHISPARR, WHISPARR2, LIDARR, CHAPTARR, SPORTARR]) {
+    test(`records the real ${target.type} v${target.version} grab on the search event`, async ({ api }) => {
       test.setTimeout(TEST_TIMEOUT);
 
       const startedAt = new Date().toISOString();
       const release = grabbableRelease(target.searchMode, target.release, target.category);
       await indexerMock.stubMany(release.mappings);
 
-      const instanceId = await arrangeInstance(api, target);
+      if (target === WHISPARR2) {
+        // Seeker picks a random year; the release only matches 2018
+        await WHISPARR2.arr.put('/api/v3/episode/monitor', { episodeIds: yearSceneIds, monitored: false });
+      }
+
+      if (target === CHAPTARR) {
+        // The release is an EPUB, so only the ebook row can grab it
+        const tagId = await CHAPTARR.arr.ensureTag(AUDIOBOOK_SKIP_TAG);
+        await setChaptarrAudiobookTags([tagId]);
+      }
+
+      if (target === SPORTARR) {
+        // The release only matches one event
+        await isolateSportarrGrabbableEvent();
+      }
+
+      const instanceId = await arrangeInstance(
+        api,
+        target,
+        target === CHAPTARR ? { instance: { skipTags: [AUDIOBOOK_SKIP_TAG] } } : {},
+      );
       await triggerSeeker(api);
 
       await waitForArrQueue(target.arr, release.downloadId, TRIGGERED_SEARCH_TIMEOUT);

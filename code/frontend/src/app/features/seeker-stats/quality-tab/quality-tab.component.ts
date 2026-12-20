@@ -17,13 +17,15 @@ import {
 } from '@core/api/cf-score.api';
 import { AppHubService } from '@core/realtime/app-hub.service';
 import { ToastService } from '@core/services/toast.service';
-import { PaginationService } from '@core/services/pagination.service';
+import { PaginationService, PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { StickyAwareDirective } from '@core/directives/sticky-aware.directive';
+import { instanceTypeHighlight } from '@shared/utils/instance-display.util';
+import { createFilterDrawer } from '@shared/utils/filter-drawer.util';
 
 const DEFAULT_SORT_BY = CfScoresSortBy.Title;
 const DEFAULT_SORT_DIRECTION = SortDirection.Asc;
 
-interface AdvancedFilters {
+interface AdvancedFilters extends Record<string, unknown> {
   instanceId: string;
   qualityProfile: string;
   cutoffFilter: CutoffFilter;
@@ -60,8 +62,6 @@ const EMPTY_FILTERS: AdvancedFilters = {
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class QualityTabComponent {
-  private static readonly PAGE_SIZE_KEY = 'cleanuparr-page-size-seeker-quality';
-
   private readonly api = inject(CfScoreApi);
   private readonly hub = inject(AppHubService);
   private readonly toast = inject(ToastService);
@@ -69,7 +69,9 @@ export class QualityTabComponent {
   private initialLoad = true;
 
   readonly currentPage = signal(1);
-  readonly pageSize = signal(this.pagination.getPageSize(QualityTabComponent.PAGE_SIZE_KEY, 50));
+  readonly pageSize = signal(
+    this.pagination.getPageSize(PAGE_SIZE_STORAGE_KEYS.seekerQuality, PaginationService.DEFAULT_PAGE_SIZE),
+  );
   readonly searchQuery = signal('');
   readonly selectedInstanceId = signal<string>('');
 
@@ -90,9 +92,11 @@ export class QualityTabComponent {
     { label: 'Descending', value: SortDirection.Desc },
   ];
 
-  readonly applied = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly draft = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly drawerOpen = signal(false);
+  private readonly filters = createFilterDrawer<AdvancedFilters>(EMPTY_FILTERS);
+  readonly applied = this.filters.applied;
+  readonly draft = this.filters.draft;
+  readonly drawerOpen = this.filters.drawerOpen;
+  readonly activeFilterCount = this.filters.activeCount;
 
   private readonly scoresParams = computed<CfScoresQuery>(() => {
     const a = this.applied();
@@ -125,13 +129,13 @@ export class QualityTabComponent {
     defaultValue: { instances: [] as CfScoreInstance[] },
   });
 
-  readonly items = computed(() => this.scoresResource.value().items);
-  readonly totalRecords = computed(() => this.scoresResource.value().totalCount);
-  readonly stats = computed(() => this.statsResource.value());
-  readonly instances = computed(() => this.instancesResource.value().instances);
+  readonly items = computed(() => this.scoresResource.hasValue() ? this.scoresResource.value().items : []);
+  readonly totalRecords = computed(() => this.scoresResource.hasValue() ? this.scoresResource.value().totalCount : 0);
+  readonly stats = computed(() => this.statsResource.hasValue() ? this.statsResource.value() : null);
+  readonly instances = computed(() => this.instancesResource.hasValue() ? this.instancesResource.value().instances : []);
   readonly instanceOptions = computed<SelectOption[]>(() => [
     { label: 'All Instances', value: '' },
-    ...this.instancesResource.value().instances.map((i) => ({ label: `${i.name} (${i.itemType})`, value: i.id })),
+    ...(this.instancesResource.hasValue() ? this.instancesResource.value().instances : []).map((i) => ({ label: `${i.name} (${i.itemType})`, value: i.id })),
   ]);
 
   readonly displayStats = computed(() => {
@@ -178,16 +182,6 @@ export class QualityTabComponent {
     ];
   });
 
-  readonly activeFilterCount = computed(() => {
-    const a = this.applied();
-    let n = 0;
-    if (a.instanceId) n++;
-    if (a.qualityProfile) n++;
-    if (a.cutoffFilter !== CutoffFilter.All) n++;
-    if (a.monitoredFilter !== MonitoredFilter.All) n++;
-    return n;
-  });
-
   constructor() {
     effect(() => {
       this.hub.cfScoresVersion();
@@ -199,18 +193,21 @@ export class QualityTabComponent {
       this.statsResource.reload();
     });
     effect(() => {
-      if (this.scoresResource.error()) {
-        this.toast.error('Failed to load CF scores');
+      const err = this.scoresResource.error();
+      if (err) {
+        this.toast.error(`Failed to load CF scores: ${err.message}`);
       }
     });
     effect(() => {
-      if (this.statsResource.error()) {
-        this.toast.error('Failed to load CF score stats');
+      const err = this.statsResource.error();
+      if (err) {
+        this.toast.error(`Failed to load CF score stats: ${err.message}`);
       }
     });
     effect(() => {
-      if (this.instancesResource.error()) {
-        this.toast.error('Failed to load instances');
+      const err = this.instancesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load instances: ${err.message}`);
       }
     });
   }
@@ -234,22 +231,22 @@ export class QualityTabComponent {
   }
 
   readonly onPageSizeChange = this.pagination.createPageSizeHandler(
-    QualityTabComponent.PAGE_SIZE_KEY,
+    PAGE_SIZE_STORAGE_KEYS.seekerQuality,
     this.pageSize,
     this.currentPage,
   );
 
   openFilters(): void {
-    this.draft.set({ ...this.applied(), instanceId: this.selectedInstanceId() });
-    this.drawerOpen.set(true);
+    this.filters.open();
+    this.filters.updateDraft('instanceId', this.selectedInstanceId());
   }
 
   resetFilters(): void {
-    this.draft.set({ ...EMPTY_FILTERS });
+    this.filters.reset();
   }
 
   applyFilters(): void {
-    const draft = { ...this.draft() };
+    const draft = { ...this.filters.draft() };
     // Quality profile options narrow to the chosen instance — clear any stale
     // selection that no longer belongs to the drafted instance's profiles.
     if (draft.qualityProfile) {
@@ -258,9 +255,9 @@ export class QualityTabComponent {
         draft.qualityProfile = '';
       }
     }
-    this.applied.set(draft);
+    this.filters.draft.set(draft);
+    this.filters.apply();
     this.selectedInstanceId.set(draft.instanceId);
-    this.drawerOpen.set(false);
     this.currentPage.set(1);
   }
 
@@ -276,7 +273,7 @@ export class QualityTabComponent {
   }
 
   updateDraft<K extends keyof AdvancedFilters>(key: K, value: AdvancedFilters[K]): void {
-    this.draft.update(d => ({ ...d, [key]: value }));
+    this.filters.updateDraft(key, value);
   }
 
   refresh(): void {
@@ -316,7 +313,5 @@ export class QualityTabComponent {
     return isBelowCutoff ? 'Below Cutoff' : 'Met';
   }
 
-  itemTypeSeverity(itemType: string): 'info' | 'default' {
-    return itemType === 'Radarr' || itemType === 'Sonarr' ? 'info' : 'default';
-  }
+  readonly itemTypeSeverity = instanceTypeHighlight;
 }

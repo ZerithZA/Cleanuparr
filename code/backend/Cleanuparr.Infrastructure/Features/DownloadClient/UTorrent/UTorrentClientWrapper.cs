@@ -14,7 +14,7 @@ public sealed class UTorrentClientWrapper : IUTorrentClientWrapper
     public Task<bool> LoginAsync()
         => _client.LoginAsync();
 
-    public Task<bool> TestConnectionAsync()
+    public Task TestConnectionAsync()
         => _client.TestConnectionAsync();
 
     public Task<List<UTorrentItem>> GetTorrentsAsync()
@@ -26,7 +26,7 @@ public sealed class UTorrentClientWrapper : IUTorrentClientWrapper
     public Task<List<UTorrentFile>?> GetTorrentFilesAsync(string hash)
         => _client.GetTorrentFilesAsync(hash);
 
-    public Task<UTorrentProperties> GetTorrentPropertiesAsync(string hash)
+    public Task<UTorrentProperties?> GetTorrentPropertiesAsync(string hash)
         => _client.GetTorrentPropertiesAsync(hash);
 
     public Task<List<string>> GetLabelsAsync()
@@ -40,4 +40,10 @@ public sealed class UTorrentClientWrapper : IUTorrentClientWrapper
 
     public Task RemoveTorrentsAsync(List<string> hashes, bool deleteData)
         => _client.RemoveTorrentsAsync(hashes, deleteData);
+
+    public Task StopTorrentsAsync(List<string> hashes)
+        => _client.StopTorrentsAsync(hashes);
+
+    public Task StartTorrentsAsync(List<string> hashes)
+        => _client.StartTorrentsAsync(hashes);
 }

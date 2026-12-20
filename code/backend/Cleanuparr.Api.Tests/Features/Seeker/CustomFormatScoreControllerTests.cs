@@ -21,7 +21,7 @@ public class CustomFormatScoreControllerTests : IDisposable
     {
         _dataContext = SeekerTestDataFactory.CreateDataContext();
         _eventsContext = SeekerTestDataFactory.CreateEventsContext();
-        _controller = new CustomFormatScoreController(_dataContext, _eventsContext, new SqliteDatabaseProvider());
+        _controller = new CustomFormatScoreController(_dataContext, _eventsContext, new SqliteDatabaseProvider(), TimeProvider.System);
     }
 
     public void Dispose()
@@ -52,6 +52,19 @@ public class CustomFormatScoreControllerTests : IDisposable
 
         body.GetProperty("Page").GetInt32().ShouldBe(1);
         body.GetProperty("Items").GetArrayLength().ShouldBe(2);
+    }
+
+    // The sentinel is not a database value.
+    [Fact]
+    public async Task GetCustomFormatScores_WithTheUnknownItemType_IgnoresTheFilter()
+    {
+        var radarr = SeekerTestDataFactory.AddRadarrInstance(_dataContext);
+        AddScoreEntry(radarr.Id, 1, "Movie A", currentScore: 100, cutoffScore: 500);
+
+        var result = await _controller.GetCustomFormatScores(itemType: InstanceType.Unknown);
+        var body = GetResponseBody(result);
+
+        body.GetProperty("Items").GetArrayLength().ShouldBe(1);
     }
 
     [Fact]

@@ -1,12 +1,22 @@
-import { resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { rmSync, truncateSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { expect } from '@playwright/test';
 import { TEST_CONFIG } from './test-config';
 import { buildSingleFileTorrent } from './torrent-fixtures';
 import type { CleanuparrApi } from './api';
+import { buildDownloadClientPayload } from './api/download-client';
 import type { ArrType } from './api/arr';
-import { LiveArr, indexerMock, liveRadarr, liveSonarr } from './live-arr';
+import { LiveArr, indexerMock, liveChaptarr, liveLidarr, liveRadarr, liveSonarr, liveSportarr, liveWhisparr, liveWhisparr2 } from './live-arr';
 import { QBittorrentDriver } from './torrent-clients/qbittorrent';
-import { TORZNAB_MOVIE_CATEGORY, TORZNAB_TV_CATEGORY } from './mocks/torznab-stubs';
+import {
+  TORZNAB_AUDIO_CATEGORY,
+  TORZNAB_EBOOK_CATEGORY,
+  TORZNAB_MOVIE_CATEGORY,
+  TORZNAB_TV_CATEGORY,
+  TORZNAB_XXX_CATEGORY,
+} from './mocks/torznab-stubs';
+import { mkdirShared, writeFileShared } from './shared-volume';
 
 /**
  * Shared arrangement for the specs that drive the Seeker against a real arr.
@@ -51,13 +61,13 @@ export interface SeededArr {
   url: string;
   apiKey: string;
   version: number;
-  searchMode: 'tvsearch' | 'movie';
+  searchMode: 'tvsearch' | 'movie' | 'music' | 'book' | 'search';
   category: number;
   release: string;
   /** Id of the seeded library item, which is always 1 in a freshly restored seed. */
   itemId: number;
   /** The arr endpoint holding that item. */
-  itemPath: 'series' | 'movie';
+  itemPath: 'series' | 'movie' | 'artist' | 'author';
   /** Title the seed gave that item. */
   seededTitle: string;
   /** Download client category the arr grabs into, set by the seed. */
@@ -94,6 +104,117 @@ export const RADARR: SeededArr = {
   downloadCategory: 'radarr',
 };
 
+export const WHISPARR: SeededArr = {
+  type: 'whisparr',
+  arr: liveWhisparr,
+  url: TEST_CONFIG.liveArr.whisparrUrl,
+  apiKey: TEST_CONFIG.liveArr.whisparrApiKey,
+  version: 3,
+  searchMode: 'movie',
+  category: TORZNAB_XXX_CATEGORY,
+  release: `Package.Holiday.2004.1080p.WEB-DL.x264-E2E${RUN_TAG}`,
+  itemId: 1,
+  itemPath: 'movie',
+  seededTitle: TEST_CONFIG.liveArr.seededWhisparrTitle,
+  downloadCategory: 'whisparr',
+};
+
+export const WHISPARR2: SeededArr = {
+  type: 'whisparr',
+  arr: liveWhisparr2,
+  url: TEST_CONFIG.liveArr.whisparr2Url,
+  apiKey: TEST_CONFIG.liveArr.whisparr2ApiKey,
+  version: 2,
+  // Its category is outside the TV range, so Whisparr v2 sends a plain search.
+  searchMode: 'search',
+  category: TORZNAB_XXX_CATEGORY,
+  release: `Tushy.18.01.01.Jane.Doe.Scene.183.XXX.1080p.WEB-DL-E2E${RUN_TAG}`,
+  itemId: TEST_CONFIG.whisparr2Seed.siteId,
+  itemPath: 'series',
+  seededTitle: TEST_CONFIG.liveArr.seededWhisparr2Title,
+  downloadCategory: 'whisparr2',
+};
+
+export const LIDARR: SeededArr = {
+  type: 'lidarr',
+  arr: liveLidarr,
+  url: TEST_CONFIG.liveArr.lidarrUrl,
+  apiKey: TEST_CONFIG.liveArr.lidarrApiKey,
+  version: 3,
+  searchMode: 'music',
+  category: TORZNAB_AUDIO_CATEGORY,
+  release: `${TEST_CONFIG.liveArr.seededArtistName} - ${TEST_CONFIG.liveArr.seededAlbumTitle} (1994) [FLAC]-E2E${RUN_TAG}`,
+  itemId: 1,
+  itemPath: 'artist',
+  seededTitle: TEST_CONFIG.liveArr.seededArtistName,
+  downloadCategory: 'lidarr',
+};
+
+export const CHAPTARR: SeededArr = {
+  type: 'chaptarr',
+  arr: liveChaptarr,
+  url: TEST_CONFIG.liveArr.chaptarrUrl,
+  apiKey: TEST_CONFIG.liveArr.chaptarrApiKey,
+  version: 0.9,
+  searchMode: 'book',
+  category: TORZNAB_EBOOK_CATEGORY,
+  release: `${TEST_CONFIG.liveArr.seededAuthorName} - ${TEST_CONFIG.liveArr.seededBookTitle} (2015) [EPUB]-E2E${RUN_TAG}`,
+  itemId: 1,
+  itemPath: 'author',
+  seededTitle: TEST_CONFIG.liveArr.seededAuthorName,
+  downloadCategory: 'chaptarr',
+};
+
+export const SPORTARR: SeededArr = {
+  type: 'sportarr',
+  arr: liveSportarr,
+  url: TEST_CONFIG.liveArr.sportarrUrl,
+  apiKey: TEST_CONFIG.liveArr.sportarrApiKey,
+  version: 4,
+  // Sportarr sends a plain search, never tvsearch.
+  searchMode: 'search',
+  category: TORZNAB_TV_CATEGORY,
+  release: `UFC Fight Night 232 Allen vs Craig 1080p WEB h264-E2E${RUN_TAG}`,
+  itemId: 1,
+  itemPath: 'series',
+  seededTitle: TEST_CONFIG.liveArr.seededLeagueName,
+  downloadCategory: 'sportarr',
+};
+
+/** Event ids in the Sportarr seed, see e2e/scripts/seed-arr.sh. */
+export const SPORTARR_EVENTS = {
+  missing: 1,
+  belowCutoff: 2,
+  grabbable: 4,
+  postponed: 5,
+  inUnmonitoredLeague: 6,
+};
+
+export async function setSportarrEventsMonitored(eventIds: number[], monitored: boolean): Promise<void> {
+  await SPORTARR.arr.put('/api/v3/episode/monitor', { episodeIds: eventIds, monitored });
+}
+
+/** Leaves the grabbable event as the only one the Seeker can pick. */
+export async function isolateSportarrGrabbableEvent(): Promise<void> {
+  await setSportarrEventsMonitored(
+    [SPORTARR_EVENTS.missing, SPORTARR_EVENTS.belowCutoff, SPORTARR_EVENTS.inUnmonitoredLeague],
+    false,
+  );
+}
+
+export async function restoreSportarrEvents(): Promise<void> {
+  await setSportarrEventsMonitored(
+    [
+      SPORTARR_EVENTS.missing,
+      SPORTARR_EVENTS.belowCutoff,
+      SPORTARR_EVENTS.grabbable,
+      SPORTARR_EVENTS.postponed,
+      SPORTARR_EVENTS.inUnmonitoredLeague,
+    ],
+    true,
+  );
+}
+
 export const qbittorrent = new QBittorrentDriver();
 
 /** Outside the qBittorrent save path, so a decoy download never finds its data. */
@@ -106,6 +227,7 @@ export interface SearchEvent {
   isDryRun: boolean;
   grabbedItems: string[] | null;
   searchReason: string;
+  contentKind: string | null;
 }
 
 export async function listSearchEvents(api: CleanuparrApi, instanceId: string): Promise<SearchEvent[]> {
@@ -154,11 +276,22 @@ export async function arrangeInstance(
     selectionStrategy: config.selectionStrategy,
     useRoundRobin: config.useRoundRobin,
     postReleaseGraceHours: config.postReleaseGraceHours,
+    quietHoursEnabled: config.quietHoursEnabled,
+    quietHoursStart: config.quietHoursStart,
+    quietHoursEnd: config.quietHoursEnd,
   };
 
   const instances = config.instances.map((i: { arrInstanceId: string }) =>
     i.arrInstanceId === instance.id
-      ? { ...i, enabled: true, monitoredOnly: true, minCycleTimeDays: 0, ...overrides.instance }
+      ? {
+          ...i,
+          enabled: true,
+          monitoredOnly: true,
+          minCycleTimeDays: 0,
+          // Grabs from earlier specs stay in the arr's history for the whole suite run.
+          recentGrabWindowHours: 0,
+          ...overrides.instance,
+        }
       : i,
   );
 
@@ -193,6 +326,23 @@ export async function arrangeInstance(
   return instance.id;
 }
 
+/** Patches one already-arranged instance's settings and asserts the update stuck. */
+export async function updateInstance(
+  api: CleanuparrApi,
+  instanceId: string,
+  patch: Record<string, unknown>,
+): Promise<void> {
+  const config = await (await api.seeker.getConfig()).json();
+  const instances = config.instances.map((i: { arrInstanceId: string }) =>
+    i.arrInstanceId === instanceId ? { ...i, ...patch } : i,
+  );
+
+  const updated = await api.seeker.updateConfig({ ...config, instances });
+  if (!updated.ok) {
+    throw new Error(`Seeker config update failed: ${await updated.text()}`);
+  }
+}
+
 /** Removes the instances and restores the settings the specs changed. */
 export async function teardownInstances(api: CleanuparrApi): Promise<void> {
   for (const instance of createdInstances.splice(0)) {
@@ -212,7 +362,7 @@ export async function teardownInstances(api: CleanuparrApi): Promise<void> {
  * A spec takes this in its setup and restores it in its teardown.
  */
 export async function snapshotLibrary(target: SeededArr): Promise<Array<Record<string, unknown>>> {
-  return target.arr.get<Array<Record<string, unknown>>>(`/api/v3/${target.itemPath}`);
+  return target.arr.get<Array<Record<string, unknown>>>(`/api/${target.arr.apiVersion}/${target.itemPath}`);
 }
 
 /**
@@ -224,7 +374,7 @@ export async function snapshotLibrary(target: SeededArr): Promise<Array<Record<s
  */
 export async function restoreLibrary(target: SeededArr, snapshot: Array<Record<string, unknown>>): Promise<void> {
   for (const item of snapshot) {
-    await target.arr.put(`/api/v3/${target.itemPath}/${item.id}`, item);
+    await target.arr.put(`/api/${target.arr.apiVersion}/${target.itemPath}/${item.id}`, item);
   }
 
   const restored = await snapshotLibrary(target);
@@ -245,7 +395,7 @@ export async function waitForArrQueue(arr: LiveArr, downloadId: string, timeoutM
 
   while (Date.now() - start < timeoutMs) {
     const records = await arr.queue();
-    if (records.some((record) => record.downloadId === downloadId)) {
+    if (records.some((record) => record.downloadId.toUpperCase() === downloadId)) {
       return;
     }
 
@@ -257,15 +407,31 @@ export async function waitForArrQueue(arr: LiveArr, downloadId: string, timeoutM
 }
 
 /**
- * Empties both arr queues and the download client.
+ * Empties every arr queue and the download client.
  *
  * The Seeker skips an item that is already downloading.
  * The client is purged first, or the arr re-adds the torrent on its next refresh.
  */
 export async function resetDownloads(): Promise<void> {
   await qbittorrent.clearAllTorrents();
-  await Promise.all([liveSonarr.clearQueue(), liveRadarr.clearQueue()]);
-  await Promise.all([waitForEmptyQueue(liveSonarr), waitForEmptyQueue(liveRadarr)]);
+  await Promise.all([
+    liveSonarr.clearQueue(),
+    liveRadarr.clearQueue(),
+    liveWhisparr.clearQueue(),
+    liveWhisparr2.clearQueue(),
+    liveLidarr.clearQueue(),
+    liveChaptarr.clearQueue(),
+    liveSportarr.clearQueue(),
+  ]);
+  await Promise.all([
+    waitForEmptyQueue(liveSonarr),
+    waitForEmptyQueue(liveRadarr),
+    waitForEmptyQueue(liveWhisparr),
+    waitForEmptyQueue(liveWhisparr2),
+    waitForEmptyQueue(liveLidarr),
+    waitForEmptyQueue(liveChaptarr),
+    waitForEmptyQueue(liveSportarr),
+  ]);
 }
 
 async function waitForEmptyQueue(arr: LiveArr, timeoutMs = 120_000): Promise<void> {
@@ -314,18 +480,61 @@ export async function addDecoyDownloads(target: SeededArr, count: number): Promi
     });
   }
 
-  // totalRecords, not the record count: a page holds at most 200.
+  // Wait on what Cleanuparr counts: the records with bytes left.
+  // totalRecords also counts a finished record, which never fills a slot.
   await expect
     .poll(async () => {
       await target.arr.refreshMonitoredDownloads();
-      return (await target.arr.queuePage(1)).totalRecords;
+      return activeQueueCount(target);
     }, { timeout: 90_000 })
     .toBeGreaterThanOrEqual(count);
+}
 
-  // Cleanuparr only counts a record with bytes left, so a complete decoy is useless.
-  const page = await target.arr.queuePage(1);
-  const active = (page.records ?? []).filter((record) => record.sizeleft > 0);
-  expect(active.length, 'the decoy downloads should still have bytes left').toBeGreaterThan(0);
+/** Queues magnets that never get metadata, so the arr reports them downloading with sizeleft 0. */
+export async function addMetadataDecoys(target: SeededArr, count: number): Promise<void> {
+  await Promise.all(
+    Array.from({ length: count }, (_, i) => {
+      const hash = randomBytes(20).toString('hex');
+      const magnetUri = `magnet:?xt=urn:btih:${hash}&dn=E2E.Metadata.${RUN_TAG}.${i}&tr=http://127.0.0.1:6969/announce`;
+
+      return qbittorrent.addMagnet({ magnetUri, savePath: '/downloads', category: target.downloadCategory });
+    }),
+  );
+
+  await expect
+    .poll(async () => {
+      await target.arr.refreshMonitoredDownloads();
+      const records = await target.arr.queue();
+      return records.filter(
+        (record) => record.downloadId && record.sizeleft === 0 && record.trackedDownloadState === 'downloading',
+      ).length;
+    }, { timeout: 90_000 })
+    .toBe(count);
+}
+
+/** Records with bytes left, across every page of the queue. */
+async function activeQueueCount(target: SeededArr): Promise<number> {
+  let active = 0;
+  let seen = 0;
+  let page = 1;
+
+  while (true) {
+    const body = await target.arr.queuePage(page);
+    const records = body.records ?? [];
+
+    if (records.length === 0) {
+      return active;
+    }
+
+    active += records.filter((record) => record.sizeleft > 0).length;
+    seen += records.length;
+
+    if (seen >= body.totalRecords) {
+      return active;
+    }
+
+    page++;
+  }
 }
 
 /**
@@ -333,11 +542,88 @@ export async function addDecoyDownloads(target: SeededArr, count: number): Promi
  *
  * With the jitter patch a run reaches its search within seconds.
  */
-export async function expectNoSearch(api: CleanuparrApi, instanceId: string, waitMs = 20_000): Promise<void> {
+export async function expectNoSearch(api: CleanuparrApi, instanceId: string, waitMs = 20_000, searchesSoFar = 0): Promise<void> {
   await triggerSeeker(api);
   await new Promise((resolve) => setTimeout(resolve, waitMs));
 
-  expect(await listSearchEvents(api, instanceId)).toHaveLength(0);
+  expect(await listSearchEvents(api, instanceId)).toHaveLength(searchesSoFar);
+}
+
+/** Tracks what arrangeQueueCleaner created, so the teardown can undo it. */
+const createdCleanerRules: string[] = [];
+const createdDownloadClients: string[] = [];
+
+let savedCleanerConfig: Record<string, unknown> | undefined;
+
+/** The cleaner reads the download client directly, so Cleanuparr needs one too. */
+export async function arrangeQueueCleaner(api: CleanuparrApi): Promise<void> {
+  const client = await (
+    await api.downloadClient.create(
+      buildDownloadClientPayload('qbittorrent', {
+        name: 'e2e-live-qbittorrent',
+        host: 'http://localhost:8090',
+        username: 'admin',
+        password: 'adminadmin',
+      }),
+    )
+  ).json();
+
+  expect(client.id, 'the download client should have been created').toBeTruthy();
+  createdDownloadClients.push(client.id);
+
+  const config = await (await api.queueCleaner.getConfig()).json();
+  savedCleanerConfig ??= config;
+
+  const enabled = await api.queueCleaner.updateConfig({ ...config, enabled: true });
+  expect(enabled.ok, `queue cleaner updateConfig: ${enabled.status}`).toBe(true);
+}
+
+/** A rule that strikes every stalled download, whatever its tracker or progress. */
+export async function createStallRule(api: CleanuparrApi, maxStrikes: number): Promise<string> {
+  const rule = await (
+    await api.queueCleaner.createRule('stall', {
+      name: 'e2e-live-stall',
+      enabled: true,
+      maxStrikes,
+      privacyType: 'Both',
+      minCompletionPercentage: 0,
+      maxCompletionPercentage: 100,
+      deletePrivateTorrentsFromClient: true,
+      changeCategory: false,
+      resetStrikesOnProgress: false,
+      minimumProgress: null,
+    })
+  ).json();
+
+  expect(rule.id, 'the stall rule should have been created').toBeTruthy();
+  createdCleanerRules.push(rule.id);
+
+  return rule.id;
+}
+
+/**
+ * Removes the rules, the client and the strikes that arrangeQueueCleaner left.
+ *
+ * A leftover strike would discount a download in the next spec of the folder.
+ */
+export async function teardownQueueCleaner(api: CleanuparrApi): Promise<void> {
+  for (const id of createdCleanerRules.splice(0)) {
+    await api.queueCleaner.deleteRule('stall', id);
+  }
+
+  for (const id of createdDownloadClients.splice(0)) {
+    await api.downloadClient.delete(id);
+  }
+
+  const struck = await (await api.strikes.list({ pageSize: 200 })).json();
+  for (const item of struck.items ?? []) {
+    await api.strikes.delete(item.downloadItemId);
+  }
+
+  if (savedCleanerConfig) {
+    await api.queueCleaner.updateConfig(savedCleanerConfig);
+    savedCleanerConfig = undefined;
+  }
 }
 
 /**
@@ -353,4 +639,66 @@ export async function triggerSeeker(api: CleanuparrApi): Promise<void> {
     res.ok,
     `Triggering the Seeker failed with ${res.status}. Did you start the stack with 'make up-arr-fast'?`,
   ).toBe(true);
+}
+
+/** The stock HD-1080p profile in both arrs, whose cutoff is Bluray-1080p. */
+export const HD_1080P_PROFILE = 4;
+
+/** Allowed by that profile and below its cutoff, so the import counts as upgradable. */
+const IMPORTED_MOVIE_FILE = 'F1 (2025) WEBDL-1080p.mkv';
+
+/** The arr ignores a file small enough to look like a sample. */
+const FILE_SIZE_BYTES = 300 * 1024 * 1024;
+
+const MOVIES_DIR = resolve(__dirname, '..', '..', 'test-data', 'radarr-movies');
+
+interface Movie {
+  id: number;
+  path: string;
+  hasFile: boolean;
+  qualityProfileId: number;
+  movieFile?: { id: number; qualityCutoffNotMet: boolean };
+}
+
+export type ProfileChanges = { upgradeAllowed: boolean; cutoffFormatScore?: number };
+
+function movieFolder(movie: Movie): string {
+  return join(MOVIES_DIR, movie.path.replace(/^\/movies\/?/, ''));
+}
+
+export function writeFakeVideo(folder: string, name: string): void {
+  mkdirShared(folder);
+  const file = join(folder, name);
+  writeFileShared(file, Buffer.alloc(0));
+  truncateSync(file, FILE_SIZE_BYTES);
+}
+
+/** Gives the seeded movie a real file that sits below the profile cutoff. */
+export async function importLowQualityMovie(profileChanges: ProfileChanges): Promise<Movie> {
+  const movie = await RADARR.arr.get<Movie>(`/api/v3/movie/${RADARR.itemId}`);
+  const profile = await RADARR.arr.get<Record<string, unknown>>(`/api/v3/qualityprofile/${HD_1080P_PROFILE}`);
+
+  await RADARR.arr.put(`/api/v3/qualityprofile/${HD_1080P_PROFILE}`, { ...profile, ...profileChanges });
+  await RADARR.arr.put(`/api/v3/movie/${RADARR.itemId}`, { ...movie, qualityProfileId: HD_1080P_PROFILE });
+
+  writeFakeVideo(movieFolder(movie), IMPORTED_MOVIE_FILE);
+
+  await RADARR.arr.post('/api/v3/command', { name: 'RescanMovie', movieIds: [RADARR.itemId] });
+
+  await expect
+    .poll(async () => (await RADARR.arr.get<Movie>(`/api/v3/movie/${RADARR.itemId}`)).hasFile, { timeout: 90_000 })
+    .toBe(true);
+
+  return RADARR.arr.get<Movie>(`/api/v3/movie/${RADARR.itemId}`);
+}
+
+/** Runs even when no test imported anything, because a half-done import still leaves a file. */
+export async function dropImportedMovie(): Promise<void> {
+  const movie = await RADARR.arr.get<Movie>(`/api/v3/movie/${RADARR.itemId}`);
+
+  if (movie.movieFile) {
+    await RADARR.arr.delete(`/api/v3/moviefile/${movie.movieFile.id}`);
+  }
+
+  rmSync(movieFolder(movie), { recursive: true, force: true });
 }

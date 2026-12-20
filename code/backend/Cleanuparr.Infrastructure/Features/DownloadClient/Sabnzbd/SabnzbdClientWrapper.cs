@@ -1,4 +1,4 @@
-using Cleanuparr.Domain.Entities.Sabnzbd.Response;
+using Cleanuparr.Domain.Entities.Sabnzbd;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
 
@@ -11,24 +11,31 @@ public sealed class SabnzbdClientWrapper : ISabnzbdClientWrapper
         _client = client;
     }
 
-    public Task<string?> GetVersionAsync()
-        => _client.GetVersionAsync();
+    /// <inheritdoc/>
+    public Task ValidateApiKeyAsync()
+        => _client.ValidateApiKeyAsync();
 
-    public Task<SabnzbdQueue> GetQueueAsync()
-        => _client.GetQueueAsync();
+    /// <inheritdoc/>
+    public Task<SabnzbdQueueData?> GetQueueAsync(string? nzoId = null)
+        => _client.GetQueueAsync(nzoId);
 
-    public Task<SabnzbdHistory> GetHistoryAsync(int limit = 0)
-        => _client.GetHistoryAsync(limit);
+    /// <inheritdoc/>
+    public Task<SabnzbdHistoryData?> GetHistoryAsync(string? nzoId = null)
+        => _client.GetHistoryAsync(nzoId);
 
-    public Task<List<string>> AddByUrlAsync(string url, string? category = null)
-        => _client.AddByUrlAsync(url, category);
+    /// <inheritdoc/>
+    public Task<string?> GetDownloadDirAsync()
+        => _client.GetDownloadDirAsync();
 
-    public Task DeleteAsync(string nzoId, bool deleteFiles, bool fromHistory)
-        => _client.DeleteAsync(nzoId, deleteFiles, fromHistory);
+    /// <inheritdoc/>
+    public Task<string?> GetCompleteDirAsync()
+        => _client.GetCompleteDirAsync();
 
-    public Task ChangeCategoryAsync(string nzoId, string category)
-        => _client.ChangeCategoryAsync(nzoId, category);
+    /// <inheritdoc/>
+    public Task DeleteFromQueueAsync(string nzoId, bool deleteFiles)
+        => _client.DeleteFromQueueAsync(nzoId, deleteFiles);
 
-    public Task CreateCategoryAsync(string name)
-        => _client.CreateCategoryAsync(name);
+    /// <inheritdoc/>
+    public Task DeleteFromHistoryAsync(string nzoId, bool deleteFiles)
+        => _client.DeleteFromHistoryAsync(nzoId, deleteFiles);
 }

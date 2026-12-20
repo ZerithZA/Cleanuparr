@@ -42,9 +42,13 @@ test.describe('Seeker — per-instance config', () => {
     for (const instance of [radarr, sonarr]) {
       expect(instance).toHaveProperty('enabled');
       expect(instance).toHaveProperty('skipTags');
+      expect(instance).toHaveProperty('includeTags');
+      expect(instance).toHaveProperty('recentGrabWindowHours');
       expect(instance).toHaveProperty('activeDownloadLimit');
+      expect(instance).toHaveProperty('ignoreStruckDownloads');
       expect(instance).toHaveProperty('minCycleTimeDays');
       expect(instance).toHaveProperty('monitoredOnly');
+      expect(instance).toHaveProperty('radarrReleaseGate');
       expect(instance).toHaveProperty('useCutoff');
       expect(instance).toHaveProperty('useCustomFormatScore');
       expect(instance).toHaveProperty('instanceName');
@@ -53,8 +57,12 @@ test.describe('Seeker — per-instance config', () => {
     }
 
     expect(radarr.monitoredOnly).toBe(true);
+    expect(radarr.radarrReleaseGate).toBe('ReleaseDate');
     expect(radarr.useCutoff).toBe(false);
     expect(radarr.useCustomFormatScore).toBe(false);
+    expect(radarr.ignoreStruckDownloads).toBe(false);
+    expect(radarr.includeTags).toEqual([]);
+    expect(radarr.recentGrabWindowHours).toBe(24);
   });
 
   test('updates per-instance settings independently', async ({ api }) => {
@@ -63,7 +71,16 @@ test.describe('Seeker — per-instance config', () => {
 
     const instances = current.instances.map((i: { arrInstanceId: string }) => {
       if (i.arrInstanceId === radarrId) {
-        return { ...i, enabled: true, monitoredOnly: false, useCutoff: true, useCustomFormatScore: true };
+        return {
+          ...i,
+          enabled: true,
+          monitoredOnly: false,
+          useCutoff: true,
+          useCustomFormatScore: true,
+          ignoreStruckDownloads: true,
+          includeTags: ['wanted', '4k'],
+          recentGrabWindowHours: 48,
+        };
       }
       if (i.arrInstanceId === sonarrId) {
         return { ...i, enabled: true, monitoredOnly: true, useCutoff: true, useCustomFormatScore: false };
@@ -81,6 +98,12 @@ test.describe('Seeker — per-instance config', () => {
     expect(radarr.monitoredOnly).toBe(false);
     expect(radarr.useCutoff).toBe(true);
     expect(radarr.useCustomFormatScore).toBe(true);
+    expect(radarr.ignoreStruckDownloads).toBe(true);
+    expect(radarr.includeTags).toEqual(['wanted', '4k']);
+    expect(radarr.recentGrabWindowHours).toBe(48);
+    expect(sonarr.includeTags).toEqual([]);
+    expect(sonarr.recentGrabWindowHours).toBe(24);
+    expect(sonarr.ignoreStruckDownloads).toBe(false);
     expect(sonarr.monitoredOnly).toBe(true);
     expect(sonarr.useCutoff).toBe(true);
     expect(sonarr.useCustomFormatScore).toBe(false);

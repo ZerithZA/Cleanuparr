@@ -1,6 +1,6 @@
+using Cleanuparr.Infrastructure.Features.DryRun;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.General;
-using Cleanuparr.Persistence.Models.Events;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -15,19 +15,29 @@ public class EventCleanupService : BackgroundService
 {
     private readonly ILogger<EventCleanupService> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TimeProvider _timeProvider;
+    private readonly DryRunActivity _dryRunActivity;
     private readonly TimeSpan _cleanupInterval = TimeSpan.FromHours(4); // Run every 4 hours
     private readonly int _eventRetentionDays = 30; // Keep events for 30 days
 
-    public EventCleanupService(ILogger<EventCleanupService> logger, IServiceScopeFactory scopeFactory)
+    public EventCleanupService(
+        ILogger<EventCleanupService> logger,
+        IServiceScopeFactory scopeFactory,
+        TimeProvider timeProvider,
+        DryRunActivity dryRunActivity)
     {
         _logger = logger;
         _scopeFactory = scopeFactory;
+        _timeProvider = timeProvider;
+        _dryRunActivity = dryRunActivity;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("Event cleanup service started. Interval: {interval}, Retention: {retention} days", 
+        _logger.LogInformation("Event cleanup service started. Interval: {Interval}, Retention: {Retention} days",
             _cleanupInterval, _eventRetentionDays);
+
+        int purgeFailures = 0;
 
         while (!stoppingToken.IsCancellationRequested)
         {
@@ -38,9 +48,11 @@ public class EventCleanupService : BackgroundService
                     break;
                 }
 
-                await PerformCleanupAsync();
-                
-                await Task.Delay(_cleanupInterval, stoppingToken);
+                bool purgeFailed = await PerformCleanupAsync();
+                purgeFailures = purgeFailed ? purgeFailures + 1 : 0;
+                TimeSpan wait = purgeFailed ? GetRetryDelay(purgeFailures) : _cleanupInterval;
+
+                await WaitForNextRunAsync(wait, stoppingToken);
             }
             catch (OperationCanceledException)
             {
@@ -56,8 +68,84 @@ public class EventCleanupService : BackgroundService
         _logger.LogInformation("Event cleanup service stopped");
     }
 
-    private async Task PerformCleanupAsync()
+    /// <summary>
+    /// Waits for the next run.
+    /// Returns early when a purge request arrives and dry run is already off.
+    /// </summary>
+    internal async Task WaitForNextRunAsync(TimeSpan wait, CancellationToken ct)
     {
+        DateTimeOffset deadline = _timeProvider.GetUtcNow() + wait;
+
+        while (true)
+        {
+            TimeSpan remaining = deadline - _timeProvider.GetUtcNow();
+
+            if (remaining <= TimeSpan.Zero)
+            {
+                return;
+            }
+
+            using CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task delayTask = Task.Delay(remaining, _timeProvider, cts.Token);
+            Task<bool> signalTask = _dryRunActivity.WaitForPurgeRequestAsync(cts.Token).AsTask();
+
+            Task winner = await Task.WhenAny(delayTask, signalTask);
+            await cts.CancelAsync();
+
+            if (winner == delayTask)
+            {
+                await ObserveLoserAsync(signalTask);
+                return;
+            }
+
+            await ObserveLoserAsync(delayTask);
+
+            await using AsyncServiceScope scope = _scopeFactory.CreateAsyncScope();
+            DataContext dataContext = scope.ServiceProvider.GetRequiredService<DataContext>();
+            GeneralConfig config = await dataContext.GeneralConfigs
+                .AsNoTracking()
+                .FirstAsync(ct);
+
+            if (!config.DryRun)
+            {
+                return;
+            }
+        }
+    }
+
+    private static async Task ObserveLoserAsync(Task loser)
+    {
+        try
+        {
+            await loser;
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled because the other task won
+        }
+    }
+
+    /// <summary>
+    /// Retry delay after a failed purge, capped at 5 minutes.
+    /// </summary>
+    internal static TimeSpan GetRetryDelay(int failures)
+    {
+        return failures switch
+        {
+            <= 1 => TimeSpan.FromSeconds(30),
+            2 => TimeSpan.FromMinutes(1),
+            _ => TimeSpan.FromMinutes(5),
+        };
+    }
+
+    /// <summary>
+    /// Runs one cleanup pass.
+    /// </summary>
+    /// <returns>True when the dry-run purge threw.</returns>
+    internal async Task<bool> PerformCleanupAsync()
+    {
+        bool purgeFailed = false;
+
         try
         {
             await using var scope = _scopeFactory.CreateAsyncScope();
@@ -68,13 +156,33 @@ public class EventCleanupService : BackgroundService
                 .AsNoTracking()
                 .FirstAsync();
 
-            DateTimeOffset eventCutoff = DateTimeOffset.UtcNow.AddDays(-_eventRetentionDays);
+            if (!config.DryRun)
+            {
+                try
+                {
+                    var dryRunPurger = scope.ServiceProvider.GetRequiredService<IDryRunPurger>();
+                    await dryRunPurger.PurgeAsync();
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Failed to purge dry-run data");
+                    purgeFailed = true;
+                }
+            }
+
+            DateTimeOffset eventCutoff = _timeProvider.GetUtcNow().AddDays(-_eventRetentionDays);
 
             // Resolved manual events are transient
             await DeleteResolvedManualEventsAsync(eventsContext, eventCutoff);
 
             // Prune events older than the configured retention window
             await PruneEventsAsync(eventsContext, config.HistoryRetentionDays);
+
+            // An active rest counts cycles for up to RestMaxDays, so keep them that long
+            int restDays = await dataContext.SeekerInstanceConfigs
+                .Where(c => c.RestUnitsEnabled)
+                .MaxAsync(c => (int?)c.RestMaxDays) ?? 0;
+            await PruneSeekerCyclesAsync(eventsContext, Math.Max(config.HistoryRetentionDays, restDays));
 
             await CleanupStrikesAsync(eventsContext, config.StrikeInactivityWindowHours);
 
@@ -85,6 +193,8 @@ public class EventCleanupService : BackgroundService
         {
             _logger.LogError(ex, "Failed to perform event cleanup");
         }
+
+        return purgeFailed;
     }
 
     internal async Task DeleteResolvedManualEventsAsync(EventsContext eventsContext, DateTimeOffset cutoff)
@@ -102,7 +212,7 @@ public class EventCleanupService : BackgroundService
 
     internal async Task PruneEventsAsync(EventsContext eventsContext, ushort retentionDays)
     {
-        DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddDays(-retentionDays);
+        DateTimeOffset cutoff = _timeProvider.GetUtcNow().AddDays(-retentionDays);
         int deleted = await eventsContext.Events
             .Where(e => e.Timestamp < cutoff)
             .ExecuteDeleteAsync();
@@ -110,6 +220,21 @@ public class EventCleanupService : BackgroundService
         if (deleted > 0)
         {
             _logger.LogInformation("Pruned {count} events older than {days} days", deleted, retentionDays);
+        }
+    }
+
+    internal async Task PruneSeekerCyclesAsync(EventsContext eventsContext, int retentionDays)
+    {
+        DateTimeOffset cutoff = _timeProvider.GetUtcNow().AddDays(-retentionDays);
+        int deleted = await eventsContext.SeekerCycles
+            .Where(c => c.CompletedAt != null && c.CompletedAt < cutoff)
+            .Where(c => eventsContext.SeekerCycles.Any(o =>
+                o.ArrInstanceId == c.ArrInstanceId && o.IsDryRun == c.IsDryRun && o.CompletedAt != null && o.CompletedAt > c.CompletedAt))
+            .ExecuteDeleteAsync();
+
+        if (deleted > 0)
+        {
+            _logger.LogInformation("Pruned {Count} search cycles older than {Days} days", deleted, retentionDays);
         }
     }
 
@@ -128,9 +253,9 @@ public class EventCleanupService : BackgroundService
         }
     }
 
-    private async Task CleanupStrikesAsync(EventsContext eventsContext, ushort inactivityWindowHours)
+    internal async Task CleanupStrikesAsync(EventsContext eventsContext, ushort inactivityWindowHours)
     {
-        var cutoffDate = DateTimeOffset.UtcNow.AddHours(-inactivityWindowHours);
+        DateTimeOffset cutoffDate = _timeProvider.GetUtcNow().AddHours(-inactivityWindowHours);
 
         // Sliding window: find items whose most recent strike is older than the inactivity window.
         // As long as a download keeps receiving new strikes, all its strikes are preserved.

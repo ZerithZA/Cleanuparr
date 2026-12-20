@@ -51,6 +51,7 @@ public static class TestDataContextFactory
 
         var options = new DbContextOptionsBuilder<EventsContext>()
             .UseSqlite(connection)
+            .UseSnakeCaseNamingConvention()
             .Options;
 
         var context = new EventsContext(options);
@@ -81,7 +82,8 @@ public static class TestDataContextFactory
             new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.Readarr, Instances = [], FailedImportMaxStrikes = 3 },
             new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.Whisparr, Instances = [], FailedImportMaxStrikes = 3 },
             new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.Sportarr, Instances = [], FailedImportMaxStrikes = 3 },
-            new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.LazyLibrarian, Instances = [], FailedImportMaxStrikes = 3 }
+            new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.LazyLibrarian, Instances = [], FailedImportMaxStrikes = 3 },
+            new ArrConfig { Id = Guid.NewGuid(), Type = InstanceType.Chaptarr, Instances = [], FailedImportMaxStrikes = 3 }
         );
 
         // Queue cleaner config
@@ -104,7 +106,8 @@ public static class TestDataContextFactory
             Readarr = new BlocklistSettings { Enabled = false },
             Whisparr = new BlocklistSettings { Enabled = false },
             Sportarr = new BlocklistSettings { Enabled = false },
-            LazyLibrarian = new BlocklistSettings { Enabled = false }
+            LazyLibrarian = new BlocklistSettings { Enabled = false },
+            Chaptarr = new BlocklistSettings { Enabled = false }
         });
 
         // Download cleaner config
@@ -222,6 +225,56 @@ public static class TestDataContextFactory
     }
 
     /// <summary>
+    /// Adds an enabled Chaptarr instance to the context
+    /// </summary>
+    public static ArrInstance AddChaptarrInstance(DataContext context, string url = "http://chaptarr:8789", bool enabled = true)
+    {
+        ArrConfig arrConfig = context.ArrConfigs.First(x => x.Type == InstanceType.Chaptarr);
+        ArrInstance instance = new()
+        {
+            Id = Guid.NewGuid(),
+            Name = "Test Chaptarr",
+            Url = new Uri(url),
+            ApiKey = "test-api-key",
+            Version = 0.9f,
+            Enabled = enabled,
+            ArrConfigId = arrConfig.Id,
+            ArrConfig = arrConfig
+        };
+
+        arrConfig.Instances.Add(instance);
+        context.ArrInstances.Add(instance);
+        context.SaveChanges();
+
+        return instance;
+    }
+
+    /// <summary>
+    /// Adds an enabled Sportarr instance to the context
+    /// </summary>
+    public static ArrInstance AddSportarrInstance(DataContext context, string url = "http://sportarr:1867", bool enabled = true)
+    {
+        ArrConfig arrConfig = context.ArrConfigs.First(x => x.Type == InstanceType.Sportarr);
+        ArrInstance instance = new()
+        {
+            Id = Guid.NewGuid(),
+            Name = "Test Sportarr",
+            Url = new Uri(url),
+            ApiKey = "test-api-key",
+            Version = 4.1f,
+            Enabled = enabled,
+            ArrConfigId = arrConfig.Id,
+            ArrConfig = arrConfig
+        };
+
+        arrConfig.Instances.Add(instance);
+        context.ArrInstances.Add(instance);
+        context.SaveChanges();
+
+        return instance;
+    }
+
+    /// <summary>
     /// Adds an enabled Whisparr instance to the context
     /// </summary>
     public static ArrInstance AddWhisparrInstance(DataContext context, string url = "http://whisparr:6969", bool enabled = true, float version = 2)
@@ -284,7 +337,7 @@ public static class TestDataContextFactory
             Id = Guid.NewGuid(),
             Name = name,
             TypeName = typeName,
-            Type = DownloadClientType.Torrent,
+            Type = typeName.ClientType(),
             Enabled = enabled,
             Host = new Uri("http://localhost:8080"),
             Username = "admin",
@@ -367,7 +420,8 @@ public static class TestDataContextFactory
         double minSeedTime = 1.0,
         double maxSeedTime = -1,
         TorrentPrivacyType privacyType = TorrentPrivacyType.Both,
-        List<string>? categories = null)
+        List<string>? categories = null,
+        SeedingRuleAction action = SeedingRuleAction.Delete)
     {
         var downloadClient = context.DownloadClients.First();
         var rule = new QBitSeedingRule
@@ -380,6 +434,7 @@ public static class TestDataContextFactory
             MaxSeedTime = maxSeedTime,
             PrivacyType = privacyType,
             DeleteSourceFiles = true,
+            Action = action,
             DownloadClientConfigId = downloadClient.Id
         };
 

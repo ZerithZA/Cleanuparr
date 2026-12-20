@@ -3,48 +3,51 @@ using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.Notifications;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Events;
+using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Persistence.Providers;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Events;
 
 /// <summary>
-/// Service for publishing events to database and SignalR hub
+/// Service for publishing events to the database and to connected clients
 /// </summary>
 public class EventPublisher : IEventPublisher
 {
     private readonly EventsContext _context;
-    private readonly IHubContext<AppHub> _appHubContext;
+    private readonly IEventNotifier _eventNotifier;
     private readonly ILogger<EventPublisher> _logger;
     private readonly INotificationPublisher _notificationPublisher;
     private readonly IDryRunInterceptor _dryRunInterceptor;
     private readonly IDatabaseProvider _databaseProvider;
+    private readonly TimeProvider _timeProvider;
 
     public EventPublisher(
         EventsContext context,
-        IHubContext<AppHub> appHubContext,
+        IEventNotifier eventNotifier,
         ILogger<EventPublisher> logger,
         INotificationPublisher notificationPublisher,
         IDryRunInterceptor dryRunInterceptor,
-        IDatabaseProvider databaseProvider)
+        IDatabaseProvider databaseProvider,
+        TimeProvider timeProvider)
     {
         _context = context;
-        _appHubContext = appHubContext;
+        _eventNotifier = eventNotifier;
         _logger = logger;
         _notificationPublisher = notificationPublisher;
         _dryRunInterceptor = dryRunInterceptor;
         _databaseProvider = databaseProvider;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
-    /// Generic method for publishing events to database and SignalR clients.
+    /// Generic method for publishing events to the database and to connected clients.
     /// Common context fields are populated here; <paramref name="configure"/> sets event-type-specific typed fields.
     /// </summary>
     public async Task PublishAsync(EventType eventType, string message, EventSeverity severity, Action<AppEvent>? configure = null, Guid? trackingId = null, Guid? strikeId = null, bool? isDryRun = null)
@@ -104,8 +107,8 @@ public class EventPublisher : IEventPublisher
 
         if (normalizedHash is not null)
         {
-            // ponytail: 1h cooldown is hardcoded by request; make it a config value only if it needs tuning.
-            DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddHours(-1);
+            // 1h cooldown is hardcoded by request; make it a config value only if it needs tuning.
+            DateTimeOffset cutoff = _timeProvider.GetUtcNow().AddHours(-1);
 
             // Suppress if an unresolved event already exists (dedup) OR one was resolved < 1h ago (post-resolve cooldown).
             bool suppress = await _context.ManualEvents.AnyAsync(e =>
@@ -143,7 +146,7 @@ public class EventPublisher : IEventPublisher
     /// <summary>
     /// Publishes a strike event with context data and notifications
     /// </summary>
-    public async Task PublishStrike(StrikeType strikeType, int strikeCount, string hash, string itemName, Guid? strikeId = null)
+    public async Task PublishStrike(StrikeType strikeType, int strikeCount, string hash, string itemName, Guid strikeId)
     {
         // Determine the appropriate EventType based on StrikeType
         EventType eventType = strikeType switch
@@ -154,6 +157,7 @@ public class EventPublisher : IEventPublisher
             StrikeType.SlowSpeed => EventType.SlowSpeedStrike,
             StrikeType.SlowTime => EventType.SlowTimeStrike,
             StrikeType.DeadTorrent => EventType.DeadTorrentStrike,
+            StrikeType.Errored => EventType.ErroredStrike,
             _ => throw new ArgumentOutOfRangeException(nameof(strikeType), strikeType, null)
         };
 
@@ -187,7 +191,7 @@ public class EventPublisher : IEventPublisher
             strikeId: strikeId,
             isDryRun: isDryRun);
 
-        // Broadcast strike to SignalR clients for real-time dashboard updates
+        // Broadcast strike for real-time dashboard updates
         await BroadcastStrikeAsync(strikeId, strikeType, hash, itemName, isDryRun);
 
         // Send notification (uses ContextProvider internally)
@@ -238,6 +242,24 @@ public class EventPublisher : IEventPublisher
     }
 
     /// <summary>
+    /// Publishes a force imported event with notifications
+    /// </summary>
+    public async Task PublishForceImported(string itemTitle, string hash)
+    {
+        await PublishAsync(
+            EventType.ForceImported,
+            "Imported a download the arr had blocked",
+            EventSeverity.Important,
+            configure: e =>
+            {
+                e.ItemTitle = itemTitle;
+                e.ItemHash = hash;
+            });
+
+        await _notificationPublisher.NotifyForceImported();
+    }
+
+    /// <summary>
     /// Publishes a download cleaned event with context data and notifications
     /// </summary>
     public async Task PublishDownloadCleaned(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
@@ -263,6 +285,68 @@ public class EventPublisher : IEventPublisher
 
         // Send notification (uses ContextProvider internally)
         await _notificationPublisher.NotifyDownloadCleaned(ratio, seedingTime, categoryName, reason);
+    }
+
+    /// <summary>
+    /// Publishes an orphaned entry moved event with notifications
+    /// </summary>
+    public async Task PublishOrphanedFileMoved(string sourcePath, string destinationPath)
+    {
+        await PublishAsync(
+            EventType.OrphanedFileMoved,
+            "Moved orphaned entry to the orphaned directory",
+            EventSeverity.Important,
+            configure: e =>
+            {
+                e.ItemTitle = Path.GetFileName(sourcePath);
+                e.OrphanedSourcePath = sourcePath;
+                e.OrphanedDestinationPath = destinationPath;
+            });
+
+        await _notificationPublisher.NotifyOrphanedFileMoved(sourcePath, destinationPath);
+    }
+
+    /// <summary>
+    /// Publishes an orphaned entry purged event with notifications
+    /// </summary>
+    public async Task PublishOrphanedFilePurged(string path, int purgeAfterHours)
+    {
+        await PublishAsync(
+            EventType.OrphanedFilePurged,
+            $"Purged orphaned entry older than {purgeAfterHours}h",
+            EventSeverity.Important,
+            configure: e =>
+            {
+                e.ItemTitle = Path.GetFileName(path);
+                e.OrphanedSourcePath = path;
+            });
+
+        await _notificationPublisher.NotifyOrphanedFilePurged(path, purgeAfterHours);
+    }
+
+    /// <summary>
+    /// Publishes a download stopped event with context data and notifications
+    /// </summary>
+    public async Task PublishDownloadStopped(double ratio, TimeSpan seedingTime, string categoryName, CleanReason reason)
+    {
+        string itemName = ContextProvider.Get<string>(ContextProvider.Keys.ItemName);
+        string hash = ContextProvider.Get<string>(ContextProvider.Keys.Hash);
+
+        await PublishAsync(
+            EventType.DownloadStopped,
+            $"Stopped item in download client with reason: {reason}",
+            EventSeverity.Important,
+            configure: e =>
+            {
+                e.ItemTitle = itemName;
+                e.ItemHash = hash;
+                e.CleanedCategory = categoryName;
+                e.SeedRatio = ratio;
+                e.SeedingTimeHours = seedingTime.TotalHours;
+                e.CleanReason = reason;
+            });
+
+        await _notificationPublisher.NotifyDownloadStopped(ratio, seedingTime, categoryName, reason);
     }
 
     /// <summary>
@@ -314,7 +398,7 @@ public class EventPublisher : IEventPublisher
     /// Publishes a search triggered event with context data and notifications.
     /// Returns the event ID so the SeekerCommandMonitor can update it on completion.
     /// </summary>
-    public async Task<Guid> PublishSearchTriggered(string itemTitle, SeekerSearchType searchType, SeekerSearchReason searchReason, Guid? cycleId = null, bool? isDryRun = null)
+    public async Task<Guid> PublishSearchTriggered(string itemTitle, SeekerSearchType searchType, SeekerSearchReason searchReason, Guid? cycleId = null, bool? isDryRun = null, SeekerContentKind? contentKind = null)
     {
         bool dryRun = isDryRun ?? await _dryRunInterceptor.IsDryRunEnabled();
 
@@ -335,6 +419,7 @@ public class EventPublisher : IEventPublisher
             ItemTitle = itemTitle,
             SearchType = searchType,
             SearchReason = searchReason,
+            ContentKind = contentKind,
         };
 
         eventEntity.IsDryRun = dryRun;
@@ -363,7 +448,7 @@ public class EventPublisher : IEventPublisher
         }
 
         existingEvent.SearchStatus = status;
-        existingEvent.CompletedAt = DateTimeOffset.UtcNow;
+        existingEvent.CompletedAt = _timeProvider.GetUtcNow();
 
         if (grabbedItems is { Count: > 0 })
         {
@@ -377,6 +462,39 @@ public class EventPublisher : IEventPublisher
         {
             await _notificationPublisher.NotifySearchItemGrabbed(existingEvent.ItemTitle ?? string.Empty, grabbedItems, instanceType, instanceUrl);
         }
+    }
+
+    /// <summary>
+    /// Publishes the cycle completed event and notification once per cycle
+    /// </summary>
+    public async Task PublishSeekerCycleCompleted(SeekerCycle cycle, string instanceName)
+    {
+        if (cycle.NotifiedAt is not null)
+        {
+            return;
+        }
+
+        int upgradesGrabbed = await _context.Events
+            .Where(e => e.CycleId == cycle.Id && e.EventType == EventType.SearchTriggered)
+            .Where(e => e.SearchReason == SeekerSearchReason.QualityCutoffNotMet
+                || e.SearchReason == SeekerSearchReason.CustomFormatScoreBelowCutoff)
+            .Where(e => e.GrabbedItems.Count > 0)
+            .CountAsync();
+
+        TimeSpan duration = (cycle.CompletedAt ?? _timeProvider.GetUtcNow()) - cycle.StartedAt;
+
+        // Set before the event save so a failed notification cannot cause a second send
+        cycle.NotifiedAt = _timeProvider.GetUtcNow();
+
+        await PublishAsync(
+            EventType.SeekerCycleCompleted,
+            $"Cycle completed on {instanceName} after {cycle.SearchedUnits} searches, {cycle.GrabbedUnits} grabbed",
+            EventSeverity.Information,
+            configure: e => e.CycleId = cycle.Id,
+            isDryRun: cycle.IsDryRun);
+
+        await _notificationPublisher.NotifySeekerCycleCompleted(
+            instanceName, duration, cycle.SearchedUnits, cycle.GrabbedUnits, upgradesGrabbed);
     }
 
     /// <summary>
@@ -434,7 +552,7 @@ public class EventPublisher : IEventPublisher
         foreach (AppEvent strandedEvent in strandedEvents)
         {
             strandedEvent.SearchStatus = SearchCommandStatus.Failed;
-            strandedEvent.CompletedAt = DateTimeOffset.UtcNow;
+            strandedEvent.CompletedAt = _timeProvider.GetUtcNow();
         }
 
         await _context.SaveChangesAsync();
@@ -468,12 +586,11 @@ public class EventPublisher : IEventPublisher
     {
         try
         {
-            // Send to all connected clients via the unified AppHub
-            await _appHubContext.Clients.All.SendAsync("EventReceived", appEventEntity);
+            await _eventNotifier.NotifyEventAsync(appEventEntity);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send event {eventId} to SignalR clients", appEventEntity.Id);
+            _logger.LogError(ex, "Failed to send event {EventId} to connected clients", appEventEntity.Id);
         }
     }
 
@@ -481,33 +598,23 @@ public class EventPublisher : IEventPublisher
     {
         try
         {
-            // Send to all connected clients via the unified AppHub
-            await _appHubContext.Clients.All.SendAsync("ManualEventReceived", appEventEntity);
+            await _eventNotifier.NotifyManualEventAsync(appEventEntity);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send event {eventId} to SignalR clients", appEventEntity.Id);
+            _logger.LogError(ex, "Failed to send event {EventId} to connected clients", appEventEntity.Id);
         }
     }
 
-    private async Task BroadcastStrikeAsync(Guid? strikeId, StrikeType strikeType, string hash, string itemName, bool isDryRun)
+    private async Task BroadcastStrikeAsync(Guid strikeId, StrikeType strikeType, string hash, string itemName, bool isDryRun)
     {
         try
         {
-            var strike = new
-            {
-                Id = strikeId ?? Guid.Empty,
-                Type = strikeType.ToString(),
-                CreatedAt = DateTimeOffset.UtcNow,
-                DownloadId = hash,
-                Title = itemName,
-                IsDryRun = isDryRun,
-            };
-            await _appHubContext.Clients.All.SendAsync("StrikeReceived", strike);
+            await _eventNotifier.NotifyStrikeAsync(strikeId, strikeType, hash, itemName, isDryRun);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send strike to SignalR clients");
+            _logger.LogError(ex, "Failed to send strike to connected clients");
         }
     }
 }

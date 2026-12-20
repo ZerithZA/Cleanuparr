@@ -6,6 +6,12 @@ import { TorrentClientDriver, pollUntilOk } from './types';
  * Requests come from 127.0.0.1 under `network_mode: host`, so login is skipped.
  * Setting `username` and `password` makes the driver log in anyway.
  */
+/**
+ * qBittorrent 5.x names the stopped states `stopped*`.
+ * 4.x and earlier name them `paused*`.
+ */
+const STOPPED_STATES = new Set(['stoppedUP', 'stoppedDL', 'pausedUP', 'pausedDL']);
+
 export class QBittorrentDriver implements TorrentClientDriver {
   readonly typeName = 'qBittorrent' as const;
   readonly cleanuparrHost: string;
@@ -57,41 +63,12 @@ export class QBittorrentDriver implements TorrentClientDriver {
   }
 
   async addTorrent({ metainfo, savePath }: { metainfo: Buffer; savePath: string; name: string; infoHash: string }): Promise<void> {
-    const form = new FormData();
-    form.append('torrents', new Blob([new Uint8Array(metainfo)]), 'torrent.torrent');
-    form.append('savepath', savePath);
-    form.append('stopped', 'true');
-    form.append('paused', 'true');
-    form.append('skip_checking', 'true');
-    form.append('autoTMM', 'false');
-    const res = await fetch(`${this.directHost}/api/v2/torrents/add`, {
-      method: 'POST',
-      headers: this.cookie ? { Cookie: this.cookie } : undefined,
-      body: form,
-    });
-    if (!res.ok) {
-      throw new Error(`qBittorrent add failed: ${res.status} ${await res.text()}`);
-    }
+    await this.postAdd(this.torrentForm(metainfo), { savePath, started: false, skipChecking: true }, 'add');
   }
 
   /** Adds a categorised torrent that seeds at once, with the hash check skipped. */
   async addSeedingTorrent({ metainfo, savePath, category }: { metainfo: Buffer; savePath: string; category: string; infoHash: string }): Promise<void> {
-    const form = new FormData();
-    form.append('torrents', new Blob([new Uint8Array(metainfo)]), 'torrent.torrent');
-    form.append('savepath', savePath);
-    form.append('stopped', 'false');
-    form.append('paused', 'false');
-    form.append('skip_checking', 'true');
-    form.append('autoTMM', 'false');
-    form.append('category', category);
-    const res = await fetch(`${this.directHost}/api/v2/torrents/add`, {
-      method: 'POST',
-      headers: this.cookie ? { Cookie: this.cookie } : undefined,
-      body: form,
-    });
-    if (!res.ok) {
-      throw new Error(`qBittorrent add (seeding) failed: ${res.status} ${await res.text()}`);
-    }
+    await this.postAdd(this.torrentForm(metainfo), { savePath, category, started: true, skipChecking: true }, 'add (seeding)');
   }
 
   /**
@@ -102,22 +79,55 @@ export class QBittorrentDriver implements TorrentClientDriver {
    * Skipping it marks the torrent complete, and then nothing is left to download.
    */
   async addStalledTorrent({ metainfo, savePath, category }: { metainfo: Buffer; savePath: string; category: string }): Promise<void> {
+    await this.postAdd(this.torrentForm(metainfo), { savePath, category, started: true, skipChecking: false }, 'add (stalled)');
+  }
+
+  /** Adds a magnet unstopped, so qBittorrent keeps fetching its metadata. */
+  async addMagnet({ magnetUri, savePath, category }: { magnetUri: string; savePath: string; category: string }): Promise<void> {
+    const form = new FormData();
+    form.append('urls', magnetUri);
+    await this.postAdd(form, { savePath, category, started: true, skipChecking: false }, 'add (magnet)');
+  }
+
+  private torrentForm(metainfo: Buffer): FormData {
     const form = new FormData();
     form.append('torrents', new Blob([new Uint8Array(metainfo)]), 'torrent.torrent');
+    return form;
+  }
+
+  private async postAdd(
+    form: FormData,
+    { savePath, category, started, skipChecking }: { savePath: string; category?: string; started: boolean; skipChecking: boolean },
+    label: string,
+  ): Promise<void> {
     form.append('savepath', savePath);
-    form.append('stopped', 'false');
-    form.append('paused', 'false');
-    form.append('skip_checking', 'false');
+    form.append('stopped', String(!started));
+    form.append('paused', String(!started));
+    form.append('skip_checking', String(skipChecking));
     form.append('autoTMM', 'false');
-    form.append('category', category);
+    if (category) {
+      form.append('category', category);
+    }
     const res = await fetch(`${this.directHost}/api/v2/torrents/add`, {
       method: 'POST',
       headers: this.cookie ? { Cookie: this.cookie } : undefined,
       body: form,
     });
     if (!res.ok) {
-      throw new Error(`qBittorrent add (stalled) failed: ${res.status} ${await res.text()}`);
+      throw new Error(`qBittorrent ${label} failed: ${res.status} ${await res.text()}`);
     }
+  }
+
+  /** The torrent's raw qBittorrent state string, or undefined when it is gone. */
+  async getState(infoHash: string): Promise<string | undefined> {
+    const res = await fetch(`${this.directHost}/api/v2/torrents/info?hashes=${infoHash.toLowerCase()}`, {
+      headers: this.cookie ? { Cookie: this.cookie } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent info failed: ${res.status} ${await res.text()}`);
+    }
+    const torrents = (await res.json()) as Array<{ state?: string }>;
+    return torrents[0]?.state;
   }
 
   /**
@@ -159,6 +169,50 @@ export class QBittorrentDriver implements TorrentClientDriver {
     }
     const items: Array<{ hash: string; category?: string; tags?: string; state?: string }> = await res.json();
     return items.find((t) => t.hash.toLowerCase() === infoHash.toLowerCase());
+  }
+
+  /** Bypasses the active-torrent queue limits so the torrent announces right away. */
+  async forceStart(infoHash: string): Promise<void> {
+    const body = new URLSearchParams({ hashes: infoHash.toLowerCase(), value: 'true' });
+    const res = await fetch(`${this.directHost}/api/v2/torrents/setForceStart`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        ...(this.cookie ? { Cookie: this.cookie } : {}),
+      },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent force start failed: ${res.status}`);
+    }
+  }
+
+  /** Tracker statuses as qBittorrent reports them: 2 is Working, 4 is Not working. */
+  async getTrackerStatuses(infoHash: string): Promise<Array<{ url: string; status: number }>> {
+    const res = await fetch(`${this.directHost}/api/v2/torrents/trackers?hash=${infoHash.toLowerCase()}`, {
+      headers: this.cookie ? { Cookie: this.cookie } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent trackers failed: ${res.status}`);
+    }
+    return (await res.json()) as Array<{ url: string; status: number }>;
+  }
+
+  /** The swarm seed count (`num_complete`, which the app reads as TotalSeeds). */
+  async getSwarmSeeds(infoHash: string): Promise<number | undefined> {
+    const res = await fetch(`${this.directHost}/api/v2/torrents/info?hashes=${infoHash.toLowerCase()}`, {
+      headers: this.cookie ? { Cookie: this.cookie } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent info failed: ${res.status}`);
+    }
+    const items = (await res.json()) as Array<{ num_complete?: number }>;
+    return items[0]?.num_complete;
+  }
+
+  async isStopped(infoHash: string): Promise<boolean> {
+    const t = await this.getTorrent(infoHash);
+    return STOPPED_STATES.has(t?.state ?? '');
   }
 
   async deleteTorrent(infoHash: string): Promise<void> {
@@ -205,5 +259,51 @@ export class QBittorrentDriver implements TorrentClientDriver {
     }
     const items: Array<{ hash: string; name: string }> = await res.json();
     return items.map((t) => ({ hash: t.hash, name: t.name }));
+  }
+
+  async getFilePriorities(infoHash: string): Promise<number[]> {
+    const res = await fetch(`${this.directHost}/api/v2/torrents/files?hash=${infoHash.toLowerCase()}`, {
+      headers: this.cookie ? { Cookie: this.cookie } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent files failed: ${res.status}`);
+    }
+    const items: Array<{ priority: number }> = await res.json();
+    return items.map((f) => f.priority);
+  }
+
+  async getExcludedFileNames(): Promise<string> {
+    const res = await fetch(`${this.directHost}/api/v2/app/preferences`, {
+      headers: this.cookie ? { Cookie: this.cookie } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent preferences failed: ${res.status}`);
+    }
+    const prefs = (await res.json()) as { excluded_file_names?: string };
+    return prefs.excluded_file_names ?? '';
+  }
+
+  async setExcludedFileNames(value: string): Promise<void> {
+    await this.setPreferences({ excluded_file_names: value });
+  }
+
+  /** With the bypass on, a login from localhost succeeds whatever the password. */
+  async setLocalAuthBypass(enabled: boolean): Promise<void> {
+    await this.setPreferences({ bypass_local_auth: enabled, bypass_auth_subnet_whitelist_enabled: enabled });
+  }
+
+  private async setPreferences(prefs: Record<string, unknown>): Promise<void> {
+    const body = new URLSearchParams({ json: JSON.stringify(prefs) });
+    const res = await fetch(`${this.directHost}/api/v2/app/setPreferences`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        ...(this.cookie ? { Cookie: this.cookie } : {}),
+      },
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      throw new Error(`qBittorrent setPreferences failed: ${res.status}`);
+    }
   }
 }

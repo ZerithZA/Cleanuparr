@@ -1,3 +1,4 @@
+using Cleanuparr.Api.Common;
 using Cleanuparr.Api.Contracts.Responses;
 using Cleanuparr.Api.Features.Strikes.Contracts.Responses;
 using Cleanuparr.Domain.Enums;
@@ -36,15 +37,7 @@ public class StrikesController : ControllerBase
             page = 1;
         }
 
-        if (pageSize < 1)
-        {
-            pageSize = 50;
-        }
-
-        if (pageSize > 500)
-        {
-            pageSize = 500;
-        }
+        pageSize = Pagination.NormalizePageSize(pageSize);
 
         var query = _context.DownloadItems
             .Include(d => d.Strikes)
@@ -53,7 +46,7 @@ public class StrikesController : ControllerBase
         // Filter by strike type: only show items that have strikes of this type
         if (!string.IsNullOrWhiteSpace(type))
         {
-            if (Enum.TryParse<StrikeType>(type, true, out var strikeType))
+            if (EnumSentinel.TryParseSelectable(type, out StrikeType strikeType))
                 query = query.Where(d => d.Strikes.Any(s => s.Type == strikeType));
         }
 
@@ -128,15 +121,7 @@ public class StrikesController : ControllerBase
             .Include(s => s.DownloadItem)
             .OrderByDescending(s => s.CreatedAt)
             .Take(count)
-            .Select(s => new RecentStrikeDto
-            {
-                Id = s.Id,
-                Type = s.Type.ToString(),
-                CreatedAt = s.CreatedAt,
-                DownloadId = s.DownloadItem.DownloadId,
-                Title = s.DownloadItem.Title,
-                IsDryRun = s.IsDryRun,
-            })
+            .Select(RecentStrikeDto.FromStrike)
             .ToListAsync();
 
         return Ok(strikes);
@@ -148,8 +133,7 @@ public class StrikesController : ControllerBase
     [HttpGet("types")]
     public ActionResult<List<string>> GetStrikeTypes()
     {
-        var types = Enum.GetNames(typeof(StrikeType)).ToList();
-        return Ok(types);
+        return Ok(EnumSentinel.SelectableNames<StrikeType>());
     }
 
     /// <summary>

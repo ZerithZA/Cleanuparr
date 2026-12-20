@@ -4,11 +4,12 @@ using Cleanuparr.Infrastructure.Events;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Features.Notifications;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence;
+using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Persistence.Providers;
-using Microsoft.AspNetCore.SignalR;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -16,6 +17,7 @@ using Shouldly;
 using Xunit;
 
 using Cleanuparr.Infrastructure.Tests.Features.Jobs.Integration;
+using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
 
 namespace Cleanuparr.Infrastructure.Tests.Services;
 
@@ -26,42 +28,44 @@ public class StrikerTests : IDisposable
     private readonly ILogger<Striker> _logger;
     private readonly EventPublisher _eventPublisher;
     private readonly Striker _striker;
+    private readonly IDryRunInterceptor _dryRunInterceptor;
+    private readonly Guid _jobRunId;
 
     public StrikerTests()
     {
         _strikerContext = CreateInMemoryEventsContext();
         _logger = Substitute.For<ILogger<Striker>>();
 
-        // Create EventPublisher with mocked dependencies
-        var eventsContext = CreateInMemoryEventsContext();
-        var hubContext = Substitute.For<IHubContext<AppHub>>();
-        var hubClients = Substitute.For<IHubClients>();
-        var clientProxy = Substitute.For<IClientProxy>();
-        hubContext.Clients.Returns(hubClients);
-        hubClients.All.Returns(clientProxy);
+        // The striker and the publisher share one scoped context in production.
+        // Event foreign keys to strikes and job runs only resolve inside one database.
+        IEventNotifier eventNotifier = Substitute.For<IEventNotifier>();
 
         var eventLogger = Substitute.For<ILogger<EventPublisher>>();
         var notificationPublisher = Substitute.For<INotificationPublisher>();
-        var dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
+        _dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
 
         // Configure dry run interceptor to report dry run as disabled by default
-        dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
 
         _eventPublisher = new EventPublisher(
-            eventsContext,
-            hubContext,
+            _strikerContext,
+            eventNotifier,
             eventLogger,
             notificationPublisher,
-            dryRunInterceptor,
-            new SqliteDatabaseProvider());
+            _dryRunInterceptor,
+            new SqliteDatabaseProvider(),
+            TimeProvider.System);
 
-        _striker = new Striker(_logger, _strikerContext, _eventPublisher, dryRunInterceptor);
+        _striker = new Striker(_logger, _strikerContext, _eventPublisher, _dryRunInterceptor);
 
         // Clear static state before each test
         Striker.RecurringHashes.Clear();
 
         // Set up required JobRunId for tests
-        ContextProvider.SetJobRunId(Guid.NewGuid());
+        _jobRunId = Guid.NewGuid();
+        _strikerContext.JobRuns.Add(new JobRun { Id = _jobRunId, Type = JobType.QueueCleaner });
+        _strikerContext.SaveChanges();
+        ContextProvider.SetJobRunId(_jobRunId);
 
         // Set up required context for recurring item events and FailedImport strikes
         ContextProvider.Set(nameof(InstanceType), (object)InstanceType.Sonarr);
@@ -78,9 +82,19 @@ public class StrikerTests : IDisposable
 
     private static EventsContext CreateInMemoryEventsContext()
     {
-        var options = new DbContextOptionsBuilder<EventsContext>()
-            .UseInMemoryDatabase(databaseName: Guid.NewGuid().ToString())
+        return TestEventsContextFactory.Create();
+    }
+
+    /// <summary>
+    /// A second context over the same database, standing in for a concurrent job.
+    /// </summary>
+    private EventsContext CreateConcurrentContext()
+    {
+        DbContextOptions<EventsContext> options = new DbContextOptionsBuilder<EventsContext>()
+            .UseSqlite((SqliteConnection)_strikerContext.Database.GetDbConnection())
+            .UseSnakeCaseNamingConvention()
             .Options;
+
         return new EventsContext(options);
     }
 
@@ -207,6 +221,93 @@ public class StrikerTests : IDisposable
     }
 
     [Fact]
+    public async Task ResetStrikeAsync_ClearsRemovalFlagWhenNoStrikesRemain()
+    {
+        // Arrange - a download condemned by the queue cleaner whose removal never went through
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 1;
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Act - the download recovers
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_KeepsRemovalFlagWhenAnotherTypeStillHasStrikes()
+    {
+        // Arrange - maxed on slow speed, struck once for stalling
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 1;
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.SlowSpeed);
+        await _striker.StrikeAndCheckLimit(hash, itemName, 5, StrikeType.Stalled);
+
+        // Act
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert - the slow speed strikes still condemn the download
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_KeepsRemovalFlagWhenRequestedTypeHasNoStrikes()
+    {
+        // Arrange - slow speed condemned the download, but no stalled strike exists to reset
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, 1, StrikeType.SlowSpeed);
+
+        // Act
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert - resetting an absent reason is not evidence that the download recovered
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_KeepsRemovalFlagWhenAnotherJobStrikesConcurrently()
+    {
+        // Arrange - another job condemns the same download
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, 5, StrikeType.Stalled);
+
+        await using EventsContext concurrent = CreateConcurrentContext();
+        DownloadItem condemned = await concurrent.DownloadItems.SingleAsync(d => d.DownloadId == hash);
+        concurrent.Strikes.Add(new Strike
+        {
+            DownloadItemId = condemned.Id,
+            JobRunId = _jobRunId,
+            Type = StrikeType.SlowSpeed,
+        });
+        condemned.IsMarkedForRemoval = true;
+        await concurrent.SaveChangesAsync();
+
+        // Act - the reset only knows its own strike
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert - the other job's strike still condemns the download
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeTrue();
+        (await _strikerContext.Strikes.AsNoTracking().CountAsync(x => x.DownloadItemId == item.Id)).ShouldBe(1);
+    }
+
+    [Fact]
     public async Task ResetStrikeAsync_OnlyResetsSpecifiedType()
     {
         // Arrange
@@ -227,6 +328,83 @@ public class StrikerTests : IDisposable
 
         stalledResult.ShouldBeFalse(); // Reset, so this is strike #1
         slowSpeedResult.ShouldBeTrue(); // Not reset, so this is strike #2 = maxStrikes
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_DryRun_KeepsLiveStrikes()
+    {
+        // Arrange - 2 live strikes and 1 dry run strike
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 5;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Act
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        List<Strike> remaining = await _strikerContext.Strikes.AsNoTracking()
+            .Where(s => s.DownloadItemId == item.Id)
+            .ToListAsync();
+        remaining.Count.ShouldBe(2);
+        remaining.ShouldAllBe(s => !s.IsDryRun);
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_DryRun_NoDryStrikes_DoesNothing()
+    {
+        // Arrange - live strikes only, dry run on
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 5;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        int eventCountBefore = await _strikerContext.Events.CountAsync();
+
+        // Act
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert - no strikes deleted, no event
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        (await _strikerContext.Strikes.AsNoTracking().CountAsync(s => s.DownloadItemId == item.Id)).ShouldBe(2);
+        (await _strikerContext.Events.CountAsync()).ShouldBe(eventCountBefore);
+    }
+
+    [Fact]
+    public async Task ResetStrikeAsync_Live_DeletesAllStrikes()
+    {
+        // Arrange - a live strike and a dry run strike of the same type
+        const string hash = "abc123";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 5;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Act
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+
+        // Assert
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        (await _strikerContext.Strikes.AsNoTracking().CountAsync(s => s.DownloadItemId == item.Id)).ShouldBe(0);
     }
 
     [Fact]
@@ -272,6 +450,7 @@ public class StrikerTests : IDisposable
     [Theory]
     [InlineData(StrikeType.Stalled)]
     [InlineData(StrikeType.DownloadingMetadata)]
+    [InlineData(StrikeType.Errored)]
     [InlineData(StrikeType.FailedImport)]
     [InlineData(StrikeType.SlowSpeed)]
     [InlineData(StrikeType.SlowTime)]
@@ -365,6 +544,156 @@ public class StrikerTests : IDisposable
     }
 
     [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_NotPreviouslyRemoved_ExceedsMax_DoesNotReportRecurring()
+    {
+        // Arrange
+        const string hash = "dry-run-not-removed";
+        const string itemName = "Dry Run Item";
+        const ushort maxStrikes = 1;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act - strike past the limit without a prior removal
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        var result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - would remove, records no recurrence
+        result.ShouldBeTrue();
+        Striker.RecurringHashes.ShouldNotContainKey(hash.ToLowerInvariant());
+        (await _strikerContext.ManualEvents.CountAsync(e => e.Type == ManualEventType.RecurringDownload)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_PreviouslyRemoved_ExceedsMax_ReportsRecurring()
+    {
+        // Arrange
+        const string hash = "dry-run-returned";
+        const string itemName = "Dry Run Returned Item";
+        const ushort maxStrikes = 1;
+
+        // A real run struck and removed the item.
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        DownloadItem downloadItem = await _strikerContext.DownloadItems.SingleAsync(d => d.DownloadId == hash);
+        downloadItem.IsRemoved = true;
+        await _strikerContext.SaveChangesAsync();
+
+        // Act - two dry strikes on the removed item
+        // Dry run ignores the live strike
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        var result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - item removed then regrabbed by the arr counts as recurring
+        result.ShouldBeTrue();
+        Striker.RecurringHashes.ShouldContainKey(hash.ToLowerInvariant());
+        (await _strikerContext.ManualEvents.CountAsync(e => e.Type == ManualEventType.RecurringDownload)).ShouldBe(1);
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_LiveRun_DoesNotCountDryRunStrikes()
+    {
+        // Arrange - two dry run strikes, then a live run with a low limit
+        const string hash = "dry-run-not-counted";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 3;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Act - first live strike
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        var result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - only 1 live strike exists, below maxStrikes
+        result.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_PreviouslyRemoved_DoesNotMutateRemovalFlags()
+    {
+        // Arrange - a real run removed the item
+        const string hash = "dry-run-flag-guard";
+        const string itemName = "Dry Run Flag Guard Item";
+        const ushort maxStrikes = 5;
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        DownloadItem downloadItem = await _strikerContext.DownloadItems.SingleAsync(d => d.DownloadId == hash);
+        downloadItem.IsRemoved = true;
+        await _strikerContext.SaveChangesAsync();
+
+        // Act - a dry run strikes the already-removed item again
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - removal flags unchanged
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsRemoved.ShouldBeTrue();
+        item.IsReturning.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_ReachesMaxStrikes_DoesNotSetMarkedForRemoval()
+    {
+        // Arrange
+        const string hash = "dry-run-marked-guard";
+        const string itemName = "Dry Run Marked Guard Item";
+        const ushort maxStrikes = 1;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act
+        bool result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - reports the hit, leaves the item unmarked
+        result.ShouldBeTrue();
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_LiveRun_PreviouslyRemoved_SetsReturningFlags()
+    {
+        // Arrange - a prior run removed the item
+        const string hash = "live-run-returning";
+        const string itemName = "Live Run Returning Item";
+        const ushort maxStrikes = 5;
+
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        DownloadItem downloadItem = await _strikerContext.DownloadItems.SingleAsync(d => d.DownloadId == hash);
+        downloadItem.IsRemoved = true;
+        await _strikerContext.SaveChangesAsync();
+
+        // Act - a live run strikes the already-removed item again
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - item flagged as returning
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsRemoved.ShouldBeFalse();
+        item.IsReturning.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_LiveRun_ReachesMaxStrikes_SetsMarkedForRemoval()
+    {
+        // Arrange
+        const string hash = "live-run-marked";
+        const string itemName = "Live Run Marked Item";
+        const ushort maxStrikes = 1;
+
+        // Act
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        item.IsMarkedForRemoval.ShouldBeTrue();
+    }
+
+    [Fact]
     public async Task StrikeAndCheckLimit_StoresTitleOnDownloadItem()
     {
         // Arrange
@@ -379,6 +708,56 @@ public class StrikerTests : IDisposable
         var downloadItem = await _strikerContext.DownloadItems.FirstOrDefaultAsync(d => d.DownloadId == hash);
         downloadItem.ShouldNotBeNull();
         downloadItem.Title.ShouldBe(itemName);
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_IgnoresLiveStrikes()
+    {
+        // Arrange - 2 live strikes, dry run on, max 3
+        const string hash = "dry-run-ignores-live";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 3;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Act
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        bool result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - live strikes ignored, dry count is 1
+        result.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task StrikeAndCheckLimit_DryRun_ResetThenStrike_StartsFromFreshDrySlate()
+    {
+        // Arrange - 2 live strikes, dry run on, max 3
+        const string hash = "dry-run-fresh-slate";
+        const string itemName = "Test Item";
+        const ushort maxStrikes = 3;
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+        await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+
+        // Act - dry reset, then a dry strike
+        await _striker.ResetStrikeAsync(hash, itemName, StrikeType.Stalled);
+        bool result = await _striker.StrikeAndCheckLimit(hash, itemName, maxStrikes, StrikeType.Stalled);
+
+        // Assert - dry count is 1, live strikes untouched
+        result.ShouldBeFalse();
+        DownloadItem item = await _strikerContext.DownloadItems.AsNoTracking()
+            .SingleAsync(d => d.DownloadId == hash);
+        int dryCount = await _strikerContext.Strikes.AsNoTracking()
+            .CountAsync(s => s.DownloadItemId == item.Id && s.IsDryRun);
+        int liveCount = await _strikerContext.Strikes.AsNoTracking()
+            .CountAsync(s => s.DownloadItemId == item.Id && !s.IsDryRun);
+        dryCount.ShouldBe(1);
+        liveCount.ShouldBe(2);
     }
 
     [Fact]

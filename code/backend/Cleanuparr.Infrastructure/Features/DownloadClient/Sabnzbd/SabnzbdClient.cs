@@ -1,5 +1,6 @@
+using System.Text;
 using System.Text.Json;
-using Cleanuparr.Domain.Entities.Sabnzbd.Response;
+using Cleanuparr.Domain.Entities.Sabnzbd;
 using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Infrastructure.Json;
 using Cleanuparr.Persistence.Models.Configuration;
@@ -7,17 +8,14 @@ using Cleanuparr.Persistence.Models.Configuration;
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
 
 /// <summary>
-/// Low-level REST client for communicating with SABnzbd's JSON API.
+/// Raw HTTP client for the SABnzbd API (<c>{host}/api?mode=...&amp;output=json&amp;apikey=...</c>).
 /// </summary>
-/// <remarks>
-/// SABnzbd authenticates every request via an <c>apikey</c> query parameter rather than a session
-/// or basic auth header. Every call below is a GET (or POST for file uploads) against the single
-/// <c>/api</c> endpoint, distinguished by the <c>mode</c> query parameter.
-/// </remarks>
 public sealed class SabnzbdClient
 {
     private readonly DownloadClientConfig _config;
     private readonly HttpClient _httpClient;
+    private SabnzbdMiscConfig? _cachedMiscConfig;
+    private bool _miscConfigFetched;
 
     public SabnzbdClient(DownloadClientConfig config, HttpClient httpClient)
     {
@@ -26,166 +24,150 @@ public sealed class SabnzbdClient
     }
 
     /// <summary>
-    /// Gets the SABnzbd version, used as a lightweight health/auth check.
+    /// Confirms the API key is accepted. <c>mode=version</c> answers without one, so login/health checks use
+    /// <c>mode=queue</c> instead, which SABnzbd rejects with HTTP 403 for a missing or wrong key.
     /// </summary>
-    public async Task<string?> GetVersionAsync()
-    {
-        var response = await SendRequest<SabnzbdVersionResponse>("version");
-        return response?.Version;
-    }
+    public async Task ValidateApiKeyAsync() =>
+        await SendRequestAsync<SabnzbdQueueResponse>("queue", ("limit", "1"));
 
     /// <summary>
-    /// Gets the active queue (jobs that are downloading, queued, paused, or otherwise in progress).
+    /// Fetches the queue, optionally filtered to a single job.
     /// </summary>
-    public async Task<SabnzbdQueue> GetQueueAsync()
+    public async Task<SabnzbdQueueData?> GetQueueAsync(string? nzoId = null)
     {
-        var response = await SendRequest<SabnzbdQueueResponse>("queue");
-        return response?.Queue ?? new SabnzbdQueue();
-    }
+        List<(string Key, string Value)> parameters = [];
 
-    /// <summary>
-    /// Gets the history (jobs that have completed or failed).
-    /// </summary>
-    /// <param name="limit">Maximum number of history entries to return. SABnzbd defaults to 0 (no limit) when not specified.</param>
-    public async Task<SabnzbdHistory> GetHistoryAsync(int limit = 0)
-    {
-        var parameters = new Dictionary<string, string>();
-
-        if (limit > 0)
+        if (!string.IsNullOrEmpty(nzoId))
         {
-            parameters["limit"] = limit.ToString();
+            parameters.Add(("nzo_ids", nzoId));
         }
 
-        var response = await SendRequest<SabnzbdHistoryResponse>("history", parameters);
-        return response?.History ?? new SabnzbdHistory();
+        SabnzbdQueueResponse? response = await SendRequestAsync<SabnzbdQueueResponse>("queue", parameters.ToArray());
+        return response?.Queue;
     }
 
     /// <summary>
-    /// Adds an NZB by URL.
+    /// Fetches the full history (not SABnzbd's default short window), optionally filtered to a single job.
     /// </summary>
-    /// <returns>The nzo_id(s) assigned to the newly added job(s).</returns>
-    public async Task<List<string>> AddByUrlAsync(string url, string? category = null)
+    public async Task<SabnzbdHistoryData?> GetHistoryAsync(string? nzoId = null)
     {
-        var parameters = new Dictionary<string, string> { ["name"] = url };
+        // limit=0 asks SABnzbd for the full history instead of its default short window.
+        List<(string Key, string Value)> parameters = [("limit", "0")];
 
-        if (!string.IsNullOrWhiteSpace(category))
+        if (!string.IsNullOrEmpty(nzoId))
         {
-            parameters["cat"] = category;
+            parameters.Add(("nzo_ids", nzoId));
         }
 
-        var response = await SendRequest<SabnzbdBasicResponse>("addurl", parameters);
-        EnsureSuccess(response, "addurl");
-        return response?.NzoIds ?? [];
+        SabnzbdHistoryResponse? response = await SendRequestAsync<SabnzbdHistoryResponse>("history", parameters.ToArray());
+        return response?.History;
     }
 
     /// <summary>
-    /// Removes a job from the queue or history.
+    /// The incomplete-downloads folder SABnzbd is configured with (<c>misc.download_dir</c>).
     /// </summary>
-    /// <param name="nzoId">The nzo_id of the job to delete.</param>
-    /// <param name="deleteFiles">Whether to also delete the downloaded/incomplete files on disk.</param>
-    /// <param name="fromHistory">Whether the job lives in history (mode=history) instead of the queue (mode=queue).</param>
-    public async Task DeleteAsync(string nzoId, bool deleteFiles, bool fromHistory)
-    {
-        var parameters = new Dictionary<string, string>
-        {
-            ["name"] = "delete",
-            ["value"] = nzoId,
-            ["del_files"] = deleteFiles ? "1" : "0",
-        };
+    public async Task<string?> GetDownloadDirAsync() => (await GetMiscConfigAsync())?.DownloadDir;
 
-        string mode = fromHistory ? "history" : "queue";
-        var response = await SendRequest<SabnzbdBasicResponse>(mode, parameters);
-        EnsureSuccess(response, mode);
+    /// <summary>
+    /// The completed-downloads folder SABnzbd is configured with (<c>misc.complete_dir</c>).
+    /// </summary>
+    public async Task<string?> GetCompleteDirAsync() => (await GetMiscConfigAsync())?.CompleteDir;
+
+    private async Task<SabnzbdMiscConfig?> GetMiscConfigAsync()
+    {
+        if (_miscConfigFetched)
+        {
+            return _cachedMiscConfig;
+        }
+
+        SabnzbdGetConfigResponse? response = await SendRequestAsync<SabnzbdGetConfigResponse>("get_config", ("section", "misc"));
+        _cachedMiscConfig = response?.Config?.Misc;
+        _miscConfigFetched = true;
+        return _cachedMiscConfig;
     }
 
     /// <summary>
-    /// Changes the category of a queued job.
+    /// Deletes a job from the queue, optionally deleting its on-disk files too.
     /// </summary>
-    public async Task ChangeCategoryAsync(string nzoId, string category)
-    {
-        var parameters = new Dictionary<string, string>
-        {
-            ["name"] = "change_cat",
-            ["value"] = nzoId,
-            ["value2"] = category,
-        };
-
-        var response = await SendRequest<SabnzbdBasicResponse>("queue", parameters);
-        EnsureSuccess(response, "change_cat");
-    }
+    public async Task DeleteFromQueueAsync(string nzoId, bool deleteFiles) =>
+        await SendActionAsync("queue", ("name", "delete"), ("value", nzoId), ("del_files", deleteFiles ? "1" : "0"));
 
     /// <summary>
-    /// Creates a category. SABnzbd has no dedicated "create category" API call;
-    /// categories are defined in server config, so this adds the category to the config.
+    /// Deletes a job from history for good (forces <c>archive=0</c>). SABnzbd's own <c>del_files</c> only
+    /// removes files for a <b>Failed</b> job; it is ignored for a Completed job.
     /// </summary>
-    public async Task CreateCategoryAsync(string name)
-    {
-        var parameters = new Dictionary<string, string>
-        {
-            ["name"] = "set_config",
-            ["section"] = "categories",
-            ["keyword"] = name,
-        };
+    public async Task DeleteFromHistoryAsync(string nzoId, bool deleteFiles) =>
+        await SendActionAsync("history", ("name", "delete"), ("value", nzoId), ("del_files", deleteFiles ? "1" : "0"), ("archive", "0"));
 
-        var response = await SendRequest<SabnzbdBasicResponse>("set_config", parameters);
-        EnsureSuccess(response, "set_config");
-    }
+    private async Task SendActionAsync(string mode, params (string Key, string Value)[] parameters) =>
+        await SendRequestAsync<SabnzbdActionResponse>(mode, parameters);
 
-    private static void EnsureSuccess(SabnzbdBasicResponse? response, string mode)
+    private async Task<T?> SendRequestAsync<T>(string mode, params (string Key, string Value)[] parameters)
     {
-        if (response is { Status: false })
+        string url = BuildUrl(mode, parameters);
+        HttpResponseMessage response;
+
+        try
         {
-            throw new SabnzbdClientException($"SABnzbd '{mode}' call failed: {response.Error ?? "unknown error"}");
+            response = await _httpClient.GetAsync(url);
+        }
+        catch (HttpRequestException exception)
+        {
+            throw new SabnzbdClientException($"SABnzbd request failed for mode '{mode}': {exception.Message}", exception);
+        }
+        catch (TaskCanceledException exception)
+        {
+            // no CancellationToken is passed in, so this is always the HttpClient timeout firing.
+            throw new SabnzbdClientException($"SABnzbd request failed for mode '{mode}': {exception.Message}", exception);
+        }
+
+        using (response)
+        {
+            string responseBody = await response.Content.ReadAsStringAsync();
+
+            // A bad or missing apikey comes back as plain text ("API Key Incorrect") with HTTP 403, not the
+            // JSON envelope checked below, so it is surfaced here from the status code.
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new SabnzbdClientException($"SABnzbd request failed for mode '{mode}': {response.StatusCode} {Truncate(responseBody)}");
+            }
+
+            try
+            {
+                // SABnzbd reports errors as HTTP 200 with {"status":false,"error":"..."}, on any mode.
+                SabnzbdActionResponse? envelope = JsonSerializer.Deserialize<SabnzbdActionResponse>(responseBody, CleanuparrJsonOptions.ExternalApiRead);
+
+                if (envelope is { Status: false })
+                {
+                    throw new SabnzbdClientException($"SABnzbd request failed for mode '{mode}': {envelope.Error}");
+                }
+
+                return JsonSerializer.Deserialize<T>(responseBody, CleanuparrJsonOptions.ExternalApiRead);
+            }
+            catch (JsonException exception)
+            {
+                throw new SabnzbdClientException($"failed to deserialize SABnzbd response for mode '{mode}': {Truncate(responseBody)}", exception);
+            }
         }
     }
 
-    private async Task<T?> SendRequest<T>(string mode, Dictionary<string, string>? parameters = null)
+    private string BuildUrl(string mode, params (string Key, string Value)[] parameters)
     {
         UriBuilder uriBuilder = new(_config.Url);
         uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api";
 
-        var query = new List<string>
-        {
-            $"mode={Uri.EscapeDataString(mode)}",
-            $"apikey={Uri.EscapeDataString(_config.ApiKey ?? string.Empty)}",
-            "output=json",
-        };
+        StringBuilder query = new();
+        query.Append("mode=").Append(Uri.EscapeDataString(mode));
+        query.Append("&output=json");
+        query.Append("&apikey=").Append(Uri.EscapeDataString(_config.ApiKey ?? string.Empty));
 
-        if (parameters is not null)
+        foreach ((string key, string value) in parameters)
         {
-            foreach (var (key, value) in parameters)
-            {
-                query.Add($"{Uri.EscapeDataString(key)}={Uri.EscapeDataString(value)}");
-            }
+            query.Append('&').Append(Uri.EscapeDataString(key)).Append('=').Append(Uri.EscapeDataString(value));
         }
 
-        uriBuilder.Query = string.Join("&", query);
-
-        HttpResponseMessage responseMessage;
-
-        try
-        {
-            responseMessage = await _httpClient.GetAsync(uriBuilder.Uri);
-        }
-        catch (HttpRequestException exception)
-        {
-            throw new SabnzbdClientException($"failed to reach SABnzbd for mode '{mode}'", exception);
-        }
-
-        responseMessage.EnsureSuccessStatusCode();
-
-        string responseJson = await responseMessage.Content.ReadAsStringAsync();
-
-        try
-        {
-            return JsonSerializer.Deserialize<T>(responseJson, CleanuparrJsonOptions.ExternalApiRead);
-        }
-        catch (JsonException exception)
-        {
-            throw new SabnzbdClientException(
-                $"failed to deserialize SABnzbd response for mode '{mode}': {Truncate(responseJson)}",
-                exception);
-        }
+        uriBuilder.Query = query.ToString();
+        return uriBuilder.Uri.ToString();
     }
 
     private static string Truncate(string responseJson) =>

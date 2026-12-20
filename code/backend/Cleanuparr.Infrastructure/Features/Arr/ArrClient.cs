@@ -1,5 +1,8 @@
 using System.Net;
+using System.Text;
 using Cleanuparr.Domain.Entities.Arr;
+using Cleanuparr.Domain.Entities.Arr.History;
+using Cleanuparr.Domain.Entities.Arr.ManualImport;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
@@ -19,6 +22,41 @@ namespace Cleanuparr.Infrastructure.Features.Arr;
 
 public abstract class ArrClient : IArrClient
 {
+    /// <summary>
+    /// What every arr calls importing a file it downloaded, as its history event id.
+    /// </summary>
+    private const int DownloadFolderImportedEvent = 3;
+
+    /// <summary>
+    /// What every arr calls grabbing a release, as its history event id.
+    /// </summary>
+    private const int GrabbedEvent = 1;
+
+    /// <summary>
+    /// Page size used when paging through an *arr instance's queue.
+    /// </summary>
+    protected const int QueuePageSize = 200;
+
+    /// <summary>
+    /// Page size used when paging through an *arr instance's wanted lists.
+    /// </summary>
+    protected const int WantedPageSize = 1000;
+
+    /// <summary>
+    /// Hard cap on pages read from a wanted list, so a stuck pagination loop can't run forever.
+    /// </summary>
+    private const int MaxWantedPages = 1000;
+
+    /// <summary>
+    /// Command API path for this app's API version.
+    /// </summary>
+    protected string CommandUrlPath => $"/api/{ApiVersion}/command";
+
+    /// <summary>
+    /// REST API version segment for this app, e.g. "v3".
+    /// </summary>
+    protected abstract string ApiVersion { get; }
+
     protected readonly ILogger<ArrClient> _logger;
     protected readonly HttpClient _httpClient;
     protected readonly IStriker _striker;
@@ -66,35 +104,6 @@ public abstract class ArrClient : IArrClient
         }
 
         return queueResponse;
-    }
-
-    public async Task<int> GetActiveDownloadCountAsync(ArrInstance arrInstance)
-    {
-        int count = 0;
-        int page = 1;
-        int processed = 0;
-
-        while (true)
-        {
-            QueueListResponse response = await GetQueueItemsAsync(arrInstance, page);
-
-            if (response.Records.Count == 0)
-            {
-                break;
-            }
-
-            count += response.Records.Count(r => r.SizeLeft > 0);
-            processed += response.Records.Count;
-
-            if (processed >= response.TotalRecords)
-            {
-                break;
-            }
-
-            page++;
-        }
-
-        return count;
     }
 
     protected bool ShouldIgnoreForPrivateTracker(QueueCleanerConfig config, bool isPrivateDownload) =>
@@ -217,7 +226,229 @@ public abstract class ArrClient : IArrClient
         return HasWarn() && (IsImportBlocked() || IsImportPending() || IsImportFailed()) || IsFailedLidarr() || IsEdgeCase();
     }
 
-    public virtual async Task DeleteQueueItemAsync(
+    
+    /// <inheritdoc/>
+    public virtual bool SupportsForceImport => false;
+
+    /// <inheritdoc/>
+    public async Task<List<ManualImportCandidate>> GetManualImportCandidatesAsync(ArrInstance arrInstance, string downloadId)
+    {
+        UriBuilder uriBuilder = new(arrInstance.Url);
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/manualimport";
+        // The arr matches the download id exactly, so the record's own casing goes back unchanged.
+        uriBuilder.Query = $"downloadId={Uri.EscapeDataString(downloadId)}&filterExistingFiles=true";
+
+        using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
+        SetApiKey(request, arrInstance.ApiKey);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+        try
+        {
+            response.EnsureSuccessStatusCode();
+        }
+        catch
+        {
+            _logger.LogError("manual import candidates failed | {Uri}", uriBuilder.Uri);
+            throw;
+        }
+
+        return await DeserializeStreamAsync<List<ManualImportCandidate>>(response) ?? [];
+    }
+
+    /// <inheritdoc/>
+    public async Task<bool> ForceImportAsync(ArrInstance arrInstance, List<ManualImportFile> files)
+    {
+        UriBuilder uriBuilder = new(arrInstance.Url);
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/command";
+
+        ManualImportCommand command = new() { Files = files };
+
+        using HttpRequestMessage request = new(HttpMethod.Post, uriBuilder.Uri);
+        request.Content = new StringContent(
+            JsonSerializer.Serialize(command, CleanuparrJsonOptions.Outbound),
+            Encoding.UTF8,
+            "application/json"
+        );
+        SetApiKey(request, arrInstance.ApiKey);
+
+        try
+        {
+            HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
+            response?.Dispose();
+            return response is not null;
+        }
+        catch
+        {
+            _logger.LogError("force import failed | {Uri}", uriBuilder.Uri);
+            throw;
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<int> GetImportedCountAsync(ArrInstance arrInstance, string downloadId)
+    {
+        UriBuilder uriBuilder = new(arrInstance.Url);
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/history";
+        // The arr counts the rows it matched, so one download's imports come back as a number.
+        uriBuilder.Query = $"downloadId={Uri.EscapeDataString(downloadId)}&eventType={DownloadFolderImportedEvent}&page=1&pageSize=1";
+
+        using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
+        SetApiKey(request, arrInstance.ApiKey);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+        try
+        {
+            response.EnsureSuccessStatusCode();
+        }
+        catch
+        {
+            _logger.LogError("history failed | {Uri}", uriBuilder.Uri);
+            throw;
+        }
+
+        ArrHistoryResponse? history = await DeserializeStreamAsync<ArrHistoryResponse>(response);
+
+        return history?.TotalRecords ?? 0;
+    }
+
+    /// <summary>
+    /// Reads the grabbed releases an arr recorded in its history since a given time.
+    /// </summary>
+    /// <param name="arrInstance">The arr instance to query.</param>
+    /// <param name="since">Only rows at or after this time are returned.</param>
+    /// <param name="extraQuery">Additional query parameters, appended as-is (e.g. "&amp;includeEpisode=true").</param>
+    /// <param name="cancellationToken">Token used to cancel the request.</param>
+    protected async Task<List<ArrHistoryRecord>> GetGrabHistorySinceAsync(ArrInstance arrInstance, DateTimeOffset since, string extraQuery, CancellationToken cancellationToken = default)
+    {
+        UriBuilder uriBuilder = new(arrInstance.Url);
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/history/since";
+        string date = Uri.EscapeDataString(since.UtcDateTime.ToString("o"));
+        uriBuilder.Query = $"date={date}&eventType={GrabbedEvent}{extraQuery}";
+
+        using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
+        SetApiKey(request, arrInstance.ApiKey);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+        try
+        {
+            response.EnsureSuccessStatusCode();
+        }
+        catch
+        {
+            _logger.LogError("grab history failed | {Uri}", uriBuilder.Uri);
+            throw;
+        }
+
+        return await DeserializeStreamAsync<List<ArrHistoryRecord>>(response, cancellationToken) ?? [];
+    }
+
+    /// <summary>
+    /// Reads every record of a paged wanted list (missing or cutoff) from an arr instance.
+    /// </summary>
+    /// <param name="arrInstance">The arr instance to query.</param>
+    /// <param name="wantedKind">The wanted list to read, "missing" or "cutoff".</param>
+    /// <param name="monitored">Only monitored items when true, only unmonitored items when false.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    protected async Task<List<T>> GetAllWantedAsync<T>(
+        ArrInstance arrInstance,
+        string wantedKind,
+        bool monitored,
+        CancellationToken cancellationToken = default
+    )
+    {
+        string monitoredValue = monitored ? "true" : "false";
+
+        return await GetAllPagesAsync<ArrPagedResponse<T>, T>(
+            page =>
+            {
+                UriBuilder uriBuilder = new(arrInstance.Url);
+                uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/{ApiVersion}/wanted/{wantedKind}";
+                uriBuilder.Query = $"page={page}&pageSize={WantedPageSize}&monitored={monitoredValue}";
+                return uriBuilder.Uri;
+            },
+            arrInstance.ApiKey,
+            response => response.Records,
+            response => response.TotalRecords,
+            wantedKind,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    /// Reads every page of a paged wanted list, stopping at the first page's total or at the page cap.
+    /// </summary>
+    /// <typeparam name="TPage">The response type of one page.</typeparam>
+    /// <typeparam name="TRecord">The record type held by a page.</typeparam>
+    /// <param name="pageUri">Builds the request uri of a 1-based page number.</param>
+    /// <param name="apiKey">The api key sent with every request.</param>
+    /// <param name="records">Selects the records of a page.</param>
+    /// <param name="totalRecords">Selects the total record count of a page.</param>
+    /// <param name="wantedKind">The wanted list name used in the failure log.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    protected async Task<List<TRecord>> GetAllPagesAsync<TPage, TRecord>(
+        Func<int, Uri> pageUri,
+        string apiKey,
+        Func<TPage, IReadOnlyList<TRecord>> records,
+        Func<TPage, int> totalRecords,
+        string wantedKind,
+        CancellationToken cancellationToken = default
+    )
+    {
+        List<TRecord> result = [];
+        int total = 0;
+        int page = 1;
+
+        do
+        {
+            Uri uri = pageUri(page);
+
+            using HttpRequestMessage request = new(HttpMethod.Get, uri);
+            SetApiKey(request, apiKey);
+
+            using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+
+            try
+            {
+                response.EnsureSuccessStatusCode();
+            }
+            catch
+            {
+                _logger.LogError("wanted {Kind} failed | {Uri}", wantedKind, uri);
+                throw;
+            }
+
+            TPage? pageResponse = await DeserializeStreamAsync<TPage>(response, cancellationToken);
+
+            if (pageResponse is null || records(pageResponse).Count is 0)
+            {
+                break;
+            }
+
+            if (total is 0)
+            {
+                total = totalRecords(pageResponse);
+            }
+
+            result.AddRange(records(pageResponse));
+
+            if (result.Count >= total)
+            {
+                break;
+            }
+
+            page++;
+        } while (page <= MaxWantedPages);
+
+        return result;
+    }
+
+    /// <inheritdoc/>
+    public virtual ManualImportFile? MapCandidate(QueueRecord record, ManualImportCandidate candidate) => null;
+
+    public virtual async Task<bool> DeleteQueueItemAsync(
         ArrInstance arrInstance,
         QueueRecord record,
         bool removeFromClient,
@@ -237,18 +468,21 @@ public abstract class ArrClient : IArrClient
             HttpResponseMessage? response = await _dryRunInterceptor.InterceptAsync(() => SendRequestAsync(request));
             response?.Dispose();
 
+            // A null response means the interceptor skipped the request.
+            string prefix = response is null ? "[DRY RUN] " : string.Empty;
+
             string logMessage;
             if (changeCategory)
             {
-                logMessage = "queue item category changed in arr with reason {reason} | {url} | {title}";
+                logMessage = prefix + "queue item category changed in arr with reason {reason} | {url} | {title}";
             }
             else if (removeFromClient)
             {
-                logMessage = "queue item deleted with reason {reason} | {url} | {title}";
+                logMessage = prefix + "queue item deleted with reason {reason} | {url} | {title}";
             }
             else
             {
-                logMessage = "queue item removed from arr with reason {reason} | {url} | {title}";
+                logMessage = prefix + "queue item removed from arr with reason {reason} | {url} | {title}";
             }
 
             _logger.LogInformation(
@@ -257,6 +491,8 @@ public abstract class ArrClient : IArrClient
                 arrInstance.Url,
                 record.Title
             );
+
+            return response is not null;
         }
         catch
         {
@@ -312,7 +548,7 @@ public abstract class ArrClient : IArrClient
     public virtual async Task<ArrCommandStatus> GetCommandStatusAsync(ArrInstance arrInstance, long commandId)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/command/{commandId}";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}{CommandUrlPath}/{commandId}";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);
@@ -326,10 +562,10 @@ public abstract class ArrClient : IArrClient
     }
 
     /// <inheritdoc/>
-    public async Task<List<ArrCommandStatus>> GetCommandsAsync(ArrInstance arrInstance)
+    public virtual async Task<List<ArrCommandStatus>> GetCommandsAsync(ArrInstance arrInstance)
     {
         UriBuilder uriBuilder = new(arrInstance.Url);
-        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}/api/v3/command";
+        uriBuilder.Path = $"{uriBuilder.Path.TrimEnd('/')}{CommandUrlPath}";
 
         using HttpRequestMessage request = new(HttpMethod.Get, uriBuilder.Uri);
         SetApiKey(request, arrInstance.ApiKey);
@@ -404,12 +640,6 @@ public abstract class ArrClient : IArrClient
         return result?.Id;
     }
 
-    private sealed class CommandIdResponse
-    {
-        [JsonPropertyName("id")]
-        public long? Id { get; init; }
-    }
-
     /// <summary>
     /// Determines whether the failed import record should be skipped
     /// </summary>
@@ -454,5 +684,6 @@ public abstract class ArrClient : IArrClient
         return true;
     }
 
+    /// <inheritdoc/>
     public abstract Task<List<Tag>> GetAllTagsAsync(ArrInstance arrInstance);
 }

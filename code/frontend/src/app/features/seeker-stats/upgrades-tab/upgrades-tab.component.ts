@@ -15,13 +15,15 @@ import {
 } from '@core/api/cf-score.api';
 import { AppHubService } from '@core/realtime/app-hub.service';
 import { ToastService } from '@core/services/toast.service';
-import { PaginationService } from '@core/services/pagination.service';
+import { PaginationService, PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { StickyAwareDirective } from '@core/directives/sticky-aware.directive';
+import { instanceTypeHighlight } from '@shared/utils/instance-display.util';
+import { createFilterDrawer } from '@shared/utils/filter-drawer.util';
 
 const DEFAULT_SORT_BY = CfUpgradesSortBy.UpgradedAt;
 const DEFAULT_SORT_DIRECTION = SortDirection.Desc;
 
-interface AdvancedFilters {
+interface AdvancedFilters extends Record<string, unknown> {
   instanceId: string;
   timeRange: string;
 }
@@ -53,8 +55,6 @@ const EMPTY_FILTERS: AdvancedFilters = {
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class UpgradesTabComponent {
-  private static readonly PAGE_SIZE_KEY = 'cleanuparr-page-size-seeker-upgrades';
-
   private readonly api = inject(CfScoreApi);
   private readonly hub = inject(AppHubService);
   private readonly toast = inject(ToastService);
@@ -62,7 +62,9 @@ export class UpgradesTabComponent {
   private initialLoad = true;
 
   readonly currentPage = signal(1);
-  readonly pageSize = signal(this.pagination.getPageSize(UpgradesTabComponent.PAGE_SIZE_KEY, 50));
+  readonly pageSize = signal(
+    this.pagination.getPageSize(PAGE_SIZE_STORAGE_KEYS.seekerUpgrades, PaginationService.DEFAULT_PAGE_SIZE),
+  );
 
   readonly searchQuery = signal('');
   readonly selectedInstanceId = signal<string>('');
@@ -70,9 +72,11 @@ export class UpgradesTabComponent {
   readonly sortBy = signal<CfUpgradesSortBy>(DEFAULT_SORT_BY);
   readonly sortDirection = signal<SortDirection>(DEFAULT_SORT_DIRECTION);
 
-  readonly applied = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly draft = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly drawerOpen = signal(false);
+  private readonly filters = createFilterDrawer<AdvancedFilters>(EMPTY_FILTERS);
+  readonly applied = this.filters.applied;
+  readonly draft = this.filters.draft;
+  readonly drawerOpen = this.filters.drawerOpen;
+  readonly activeFilterCount = this.filters.activeCount;
 
   private readonly upgradesParams = computed<CfScoreUpgradesQuery>(() => {
     const a = this.applied();
@@ -99,11 +103,11 @@ export class UpgradesTabComponent {
     defaultValue: { instances: [] as CfScoreInstance[] },
   });
 
-  readonly upgrades = computed(() => this.upgradesResource.value().items);
-  readonly totalRecords = computed(() => this.upgradesResource.value().totalCount);
+  readonly upgrades = computed(() => this.upgradesResource.hasValue() ? this.upgradesResource.value().items : []);
+  readonly totalRecords = computed(() => this.upgradesResource.hasValue() ? this.upgradesResource.value().totalCount : 0);
   readonly instanceOptions = computed<SelectOption[]>(() => [
     { label: 'All Instances', value: '' },
-    ...this.instancesResource.value().instances.map((i) => ({ label: `${i.name} (${i.itemType})`, value: i.id })),
+    ...(this.instancesResource.hasValue() ? this.instancesResource.value().instances : []).map((i) => ({ label: `${i.name} (${i.itemType})`, value: i.id })),
   ]);
 
   readonly sortOptions: SelectOption[] = [
@@ -127,14 +131,6 @@ export class UpgradesTabComponent {
     { label: 'All Time', value: '0' },
   ];
 
-  readonly activeFilterCount = computed(() => {
-    const a = this.applied();
-    let n = 0;
-    if (a.instanceId) n++;
-    if (a.timeRange !== EMPTY_FILTERS.timeRange) n++;
-    return n;
-  });
-
   constructor() {
     effect(() => {
       this.hub.cfScoresVersion();
@@ -145,13 +141,15 @@ export class UpgradesTabComponent {
       this.upgradesResource.reload();
     });
     effect(() => {
-      if (this.upgradesResource.error()) {
-        this.toast.error('Failed to load upgrades');
+      const err = this.upgradesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load upgrades: ${err.message}`);
       }
     });
     effect(() => {
-      if (this.instancesResource.error()) {
-        this.toast.error('Failed to load instances');
+      const err = this.instancesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load instances: ${err.message}`);
       }
     });
   }
@@ -175,37 +173,33 @@ export class UpgradesTabComponent {
   }
 
   readonly onPageSizeChange = this.pagination.createPageSizeHandler(
-    UpgradesTabComponent.PAGE_SIZE_KEY,
+    PAGE_SIZE_STORAGE_KEYS.seekerUpgrades,
     this.pageSize,
     this.currentPage,
   );
 
   openFilters(): void {
-    this.draft.set({ ...this.applied(), instanceId: this.selectedInstanceId() });
-    this.drawerOpen.set(true);
+    this.filters.open();
+    this.filters.updateDraft('instanceId', this.selectedInstanceId());
   }
 
   resetFilters(): void {
-    this.draft.set({ ...EMPTY_FILTERS });
+    this.filters.reset();
   }
 
   applyFilters(): void {
-    const draft = { ...this.draft() };
-    this.applied.set(draft);
-    this.selectedInstanceId.set(draft.instanceId);
-    this.drawerOpen.set(false);
+    this.filters.apply();
+    this.selectedInstanceId.set(this.filters.applied().instanceId);
     this.currentPage.set(1);
   }
 
   updateDraft<K extends keyof AdvancedFilters>(key: K, value: AdvancedFilters[K]): void {
-    this.draft.update(d => ({ ...d, [key]: value }));
+    this.filters.updateDraft(key, value);
   }
 
   refresh(): void {
     this.upgradesResource.reload();
   }
 
-  itemTypeSeverity(itemType: string): 'info' | 'default' {
-    return itemType === 'Radarr' || itemType === 'Sonarr' ? 'info' : 'default';
-  }
+  readonly itemTypeSeverity = instanceTypeHighlight;
 }

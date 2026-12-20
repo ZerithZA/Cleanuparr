@@ -3,6 +3,15 @@ import { ApplicationPathService } from './base-path.service';
 
 type FieldMappings = Record<string, Record<string, string>>;
 
+function strikeSectionKeys(prefix: string, anchor: string): Record<string, string> {
+  return {
+    [`${prefix}.maxStrikes`]: `${anchor}-max-strikes`,
+    [`${prefix}.ignorePrivate`]: `${anchor}-ignore-private`,
+    [`${prefix}.deletePrivate`]: `${anchor}-delete-private`,
+    [`${prefix}.changeCategory`]: `${anchor}-change-category`,
+  };
+}
+
 @Injectable({ providedIn: 'root' })
 export class DocumentationService {
   private readonly pathService = inject(ApplicationPathService);
@@ -14,14 +23,14 @@ export class DocumentationService {
       'useAdvancedScheduling': 'scheduling-mode',
       'cronExpression': 'cron-expression',
       'processNoContentId': 'process-downloads-with-no-content-id',
-      'failedImport.maxStrikes': 'failed-import-max-strikes',
-      'failedImport.ignorePrivate': 'failed-import-ignore-private',
-      'failedImport.deletePrivate': 'failed-import-delete-private',
-      'failedImport.changeCategory': 'failed-import-change-category',
+      ...strikeSectionKeys('failedImport', 'failed-import'),
       'failedImport.skipIfNotFoundInClient': 'failed-import-skip-if-not-found-in-client',
       'failedImport.pattern-mode': 'failed-import-pattern-mode',
       'failedImport.patterns': 'failed-import-patterns',
+      'failedImport.forceImport': 'failed-import-force-import',
+      'failedImport.forceImportMaxTries': 'failed-import-force-import-max-tries',
       'downloadingMetadataMaxStrikes': 'stalled-downloading-metadata-max-strikes',
+      ...strikeSectionKeys('errored', 'errored'),
       'aiImport.enabled': 'ai-import-enabled',
       'aiImport.ollamaUrl': 'ai-import-ollama-url',
       'aiImport.model': 'ai-import-model',
@@ -37,6 +46,7 @@ export class DocumentationService {
       'stallRule.enabled': 'stalled-enabled',
       'stallRule.maxStrikes': 'stalled-max-strikes',
       'stallRule.privacyType': 'stalled-privacy-type',
+      'stallRule.contentType': 'stalled-applies-to',
       'stallRule.completionRange': 'stalled-completion-percentage-range',
       'stallRule.resetStrikesOnProgress': 'stalled-reset-strikes-on-progress',
       'stallRule.minimumProgress': 'stalled-minimum-progress-to-reset',
@@ -48,12 +58,14 @@ export class DocumentationService {
       'slowRule.minSpeed': 'slow-min-speed',
       'slowRule.maxTimeHours': 'slow-maximum-time-hours',
       'slowRule.privacyType': 'slow-privacy-type',
+      'slowRule.contentType': 'slow-applies-to',
       'slowRule.completionRange': 'slow-completion-percentage-range',
       'slowRule.ignoreAboveSize': 'slow-ignore-above-size',
       'slowRule.resetStrikesOnProgress': 'slow-reset-strikes-on-progress',
       'slowRule.ignoreWhileAltSpeedActive': 'slow-ignore-while-alternate-speed-active',
       'slowRule.deletePrivateTorrentsFromClient': 'slow-delete-private-from-client',
       'slowRule.changeCategory': 'slow-change-category',
+      'usenet.removeFailed': 'usenet-remove-failed-sabnzbd-downloads',
     },
     'general': {
       'displaySupportBanner': 'display-support-banner',
@@ -97,15 +109,17 @@ export class DocumentationService {
       'maxSeedTime': 'max-seed-time',
       'minSeeders': 'min-seeders',
       'maxInactiveDays': 'max-inactive-days',
+      'action': 'action',
       'deleteSourceFiles': 'delete-source-files',
       'unlinkedEnabled': 'enable-unlinked-download-handling',
       'unlinkedTargetCategory': 'target-category',
       'unlinkedUseTag': 'use-tag',
       'unlinkedIgnoredRootDir': 'ignored-root-directory',
       'unlinkedCategories': 'unlinked-categories',
-      'deadTorrentEnabled': 'enable-dead-torrent',
+      'deadTorrentEnabled': 'enable-dead-torrent-handling',
       'deadTorrentTargetCategory': 'dead-torrent-target-category',
       'deadTorrentUseTag': 'dead-torrent-use-tag',
+      'deadTorrentIgnoreSeeders': 'dead-torrent-ignore-seeders',
       'deadTorrentStrikes': 'dead-torrent-strikes',
       'deadTorrentCategories': 'dead-torrent-categories',
       'orphanedFilesEnabled': 'enabled-per-client',
@@ -135,8 +149,12 @@ export class DocumentationService {
       'host': 'client-host',
       'urlBase': 'url-base-path',
       'externalUrl': 'external-url',
+      'useFloodTags': 'flood-tags',
       'username': 'username',
       'password': 'password',
+      'httpAuthType': 'http-authentication',
+      'httpAuthUsername': 'http-authentication',
+      'httpAuthPassword': 'http-authentication',
       'downloadDirectorySource': 'download-directory-source-and-target',
       'downloadDirectoryTarget': 'download-directory-source-and-target',
     },
@@ -145,17 +163,21 @@ export class DocumentationService {
       'blacklistPath': 'blacklist-path',
     },
     'notifications': {
-      'enabled': 'enabled',
-      'name': 'provider-name',
-      'eventTriggers': 'event-configuration',
       'onFailedImportStrike': 'event-configuration',
       'onStalledStrike': 'event-configuration',
       'onSlowStrike': 'event-configuration',
       'onQueueItemDeleted': 'event-configuration',
       'onDownloadCleaned': 'event-configuration',
+      'onDownloadStopped': 'event-configuration',
       'onCategoryChanged': 'event-configuration',
       'onSearchTriggered': 'event-configuration',
       'onSearchItemGrabbed': 'event-configuration',
+      'onForceImported': 'event-configuration',
+      'onErroredStrike': 'event-configuration',
+      'onSeekerCycleCompleted': 'event-configuration',
+      'onOrphanedFileMoved': 'orphaned-file-moved',
+      'onOrphanedFilePurged': 'orphaned-file-purged',
+      'includeImages': 'include-images',
     },
     'notifications/notifiarr': {
       'apiKey': 'api-key',
@@ -207,6 +229,8 @@ export class DocumentationService {
       'externalUrl': 'external-url',
       'apiKey': 'api-key',
       'version': 'api-version',
+      'failedImportOverride': 'failed-import-max-strikes',
+      'failedImportMaxStrikes': 'failed-import-max-strikes',
     },
     'account': {
       'oidcEnabled': 'enable-oidc',
@@ -224,6 +248,20 @@ export class DocumentationService {
       'applicationToken': 'application-token',
       'priority': 'priority',
     },
+    'notifications/webhook': {
+      'url': 'url',
+      'method': 'method',
+      'headers': 'headers',
+    },
+    'notifications/email': {
+      'host': 'host',
+      'port': 'port',
+      'encryption': 'encryption',
+      'username': 'username',
+      'password': 'password',
+      'from': 'from',
+      'to': 'to',
+    },
     'seeker': {
       'searchEnabled': 'search-enabled',
       'searchInterval': 'search-interval',
@@ -235,11 +273,21 @@ export class DocumentationService {
       'useCustomFormatScore': 'use-custom-format-score',
       'useRoundRobin': 'round-robin',
       'postReleaseGraceHours': 'post-release-grace-period',
+      'quietHoursEnabled': 'quiet-hours',
       'missingSearchEnabled': 'enable-missing-search',
       'enabled': 'instance-enabled',
+      'includeTags': 'instance-include-tags',
       'skipTags': 'instance-skip-tags',
       'activeDownloadLimit': 'instance-active-download-limit',
+      'ignoreStruckDownloads': 'instance-ignore-struck-downloads',
+      'recentGrabWindowHours': 'instance-recent-grab-window',
+      'restUnitsEnabled': 'instance-rest-items-that-find-nothing',
+      'restMaxDays': 'instance-max-rest-days',
       'minCycleTimeDays': 'instance-min-cycle-time-days',
+      'searchSpecials': 'instance-search-for-specials',
+      'searchAnime': 'instance-search-for-anime',
+      'sonarrSearchMode': 'instance-search-mode',
+      'radarrReleaseGate': 'instance-release-gate',
     },
   };
 
@@ -247,14 +295,5 @@ export class DocumentationService {
     const anchor = this.fieldMappings[section]?.[fieldName];
     const url = this.pathService.buildDocumentationUrl(section, anchor);
     window.open(url, '_blank', 'noopener,noreferrer');
-  }
-
-  getFieldDocumentationUrl(section: string, fieldName: string): string {
-    const anchor = this.fieldMappings[section]?.[fieldName];
-    return this.pathService.buildDocumentationUrl(section, anchor);
-  }
-
-  hasFieldDocumentation(section: string, fieldName: string): boolean {
-    return !!this.fieldMappings[section]?.[fieldName];
   }
 }

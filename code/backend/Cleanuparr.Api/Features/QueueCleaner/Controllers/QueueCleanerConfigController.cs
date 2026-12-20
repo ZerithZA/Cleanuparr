@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Cleanuparr.Api.Extensions;
 using Cleanuparr.Api.Features.QueueCleaner.Contracts.Requests;
+using Cleanuparr.Api.Features.QueueCleaner.Contracts.Responses;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Ollama;
 using Cleanuparr.Infrastructure.Services.Interfaces;
@@ -67,10 +68,10 @@ public sealed class QueueCleanerConfigController : ControllerBase
         await DataContext.Lock.WaitAsync();
         try
         {
-            var config = await _dataContext.QueueCleanerConfigs
+            QueueCleanerConfig config = await _dataContext.QueueCleanerConfigs
                 .AsNoTracking()
                 .FirstAsync();
-            return Ok(config);
+            return Ok(QueueCleanerConfigResponse.From(config));
         }
         finally
         {
@@ -100,6 +101,7 @@ public sealed class QueueCleanerConfigController : ControllerBase
             oldConfig.FailedImport = newConfigDto.FailedImport;
             oldConfig.AiImport = newConfigDto.AiImport;
             oldConfig.DownloadingMetadataMaxStrikes = newConfigDto.DownloadingMetadataMaxStrikes;
+            oldConfig.Errored = newConfigDto.Errored;
             oldConfig.ProcessNoContentId = newConfigDto.ProcessNoContentId;
             oldConfig.IgnoredDownloads = newConfigDto.IgnoredDownloads;
 

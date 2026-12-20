@@ -11,14 +11,13 @@ using Cleanuparr.Infrastructure.Features.DownloadRemover;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Features.Notifications;
-using Cleanuparr.Infrastructure.Hubs;
+using Cleanuparr.Infrastructure.Realtime;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Persistence.Models.State;
 using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Providers;
-using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
@@ -43,6 +42,7 @@ public class QueueItemRemoverTests : IDisposable
     private readonly EventsContext _eventsContext;
     private readonly DataContext _dataContext;
     private readonly ILazyLibrarianService _lazyLibrarianService = Substitute.For<ILazyLibrarianService>();
+    private readonly IDryRunInterceptor _dryRunInterceptor;
     private readonly QueueItemRemover _queueItemRemover;
     private readonly Guid _jobRunId;
 
@@ -66,24 +66,22 @@ public class QueueItemRemoverTests : IDisposable
         _eventsContext.SaveChanges();
         ContextProvider.SetJobRunId(_jobRunId);
 
-        var hubContext = Substitute.For<IHubContext<AppHub>>();
-        var clients = Substitute.For<IHubClients>();
-        clients.All.Returns(Substitute.For<IClientProxy>());
-        hubContext.Clients.Returns(clients);
+        IEventNotifier eventNotifier = Substitute.For<IEventNotifier>();
 
-        var dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
-        dryRunInterceptor.IsDryRunEnabled().Returns(false);
-        dryRunInterceptor
+        _dryRunInterceptor = Substitute.For<IDryRunInterceptor>();
+        _dryRunInterceptor.IsDryRunEnabled().Returns(false);
+        _dryRunInterceptor
             .InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
             .ReturnsForAnyArgs(Task.CompletedTask);
 
         _eventPublisher = new EventPublisher(
             _eventsContext,
-            hubContext,
+            eventNotifier,
             Substitute.For<ILogger<EventPublisher>>(),
             Substitute.For<INotificationPublisher>(),
-            dryRunInterceptor,
-            new SqliteDatabaseProvider());
+            _dryRunInterceptor,
+            new SqliteDatabaseProvider(),
+            TimeProvider.System);
 
         // Create in-memory DataContext with seeded SeekerConfig
         _dataContext = TestDataContextFactory.Create();
@@ -123,6 +121,7 @@ public class QueueItemRemoverTests : IDisposable
         },
         DeleteReason = DeleteReason.Stalled,
         JobRunId = _jobRunId,
+        IsDryRun = false,
     };
 
     private void StubProgress(int progress)
@@ -161,7 +160,7 @@ public class QueueItemRemoverTests : IDisposable
         StubProgress(-1);
         _lazyLibrarianService
             .ResetItemAsync(Arg.Any<ArrInstance>(), Arg.Any<LazyLibrarianQueueItem>())
-            .Returns(Task.FromException(new Exception("lazylibrarian is down")));
+            .Returns(Task.FromException<bool>(new Exception("lazylibrarian is down")));
         QueueItemRemoveRequest request = CreateLazyLibrarianRequest(removedFromClient: true);
 
         // Act
@@ -328,6 +327,59 @@ public class QueueItemRemoverTests : IDisposable
     }
 
     [Fact]
+    public async Task RemoveQueueItemAsync_WithAdditionalSearchItems_AddsOneSearchQueueItemPerSearchItem()
+    {
+        // Arrange
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+        ArrRemovalTarget target = request.ArrTarget() with
+        {
+            AdditionalSearchItems = [new SeriesSearchItem { Id = 456, SeriesId = 9, SearchType = SeriesSearchType.Episode }],
+        };
+        request = request with { Target = target };
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        List<SearchQueueItem> queueItems = await _eventsContext.SearchQueue.ToListAsync();
+        queueItems.Select(x => x.ItemId).ShouldBe([123L, 456L], ignoreOrder: true);
+        SearchQueueItem additional = queueItems.Single(x => x.ItemId == 456);
+        additional.SeriesId.ShouldBe(9);
+        additional.SearchType.ShouldBe(SeriesSearchType.Episode.ToString());
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RemoveQueueItemAsync_FlagsSearchQueueItemsAsDryRunWhenTheDeleteWasSkipped(bool sent, bool expectedDryRun)
+    {
+        // Arrange
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+        ArrRemovalTarget target = request.ArrTarget() with
+        {
+            AdditionalSearchItems = [new SeriesSearchItem { Id = 456, SeriesId = 9, SearchType = SeriesSearchType.Episode }],
+        };
+        request = request with { Target = target };
+
+        _arrClient
+            .DeleteQueueItemAsync(
+                Arg.Any<ArrInstance>(),
+                Arg.Any<QueueRecord>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<DeleteReason>())
+            .Returns(sent);
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        List<SearchQueueItem> queueItems = await _eventsContext.SearchQueue.ToListAsync();
+        queueItems.Count.ShouldBe(2);
+        queueItems.ShouldAllBe(x => x.IsDryRun == expectedDryRun);
+    }
+
+    [Fact]
     public async Task RemoveQueueItemAsync_Success_AddsSearchQueueItem()
     {
         // Arrange
@@ -364,6 +416,7 @@ public class QueueItemRemoverTests : IDisposable
     [InlineData(InstanceType.Radarr)]
     [InlineData(InstanceType.Lidarr)]
     [InlineData(InstanceType.Readarr)]
+    [InlineData(InstanceType.Chaptarr)]
     [InlineData(InstanceType.Whisparr)]
     public async Task RemoveQueueItemAsync_UsesCorrectClientForInstanceType(InstanceType instanceType)
     {
@@ -556,6 +609,66 @@ public class QueueItemRemoverTests : IDisposable
     }
 
     [Fact]
+    public async Task RemoveQueueItemAsync_WhenDeleteFails_ClearsTheRemovalFlag()
+    {
+        // Arrange: the arr refuses the delete, so the download stays in the queue
+        var request = CreateRemoveRequest();
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "abc123def456",
+            Title = "Test Record",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        _arrClient
+            .DeleteQueueItemAsync(
+                Arg.Any<ArrInstance>(),
+                Arg.Any<QueueRecord>(),
+                Arg.Any<bool>(),
+                Arg.Any<bool>(),
+                Arg.Any<DeleteReason>())
+            .ThrowsAsync(new HttpRequestException("Server error", null, HttpStatusCode.InternalServerError));
+
+        // Act
+        await Should.ThrowAsync<HttpRequestException>(
+            () => _queueItemRemover.RemoveQueueItemAsync(request));
+
+        // Assert: nothing keeps treating the download as condemned
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "abc123def456");
+        item.IsMarkedForRemoval.ShouldBeFalse();
+        item.IsRemoved.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_WhenTheResetFails_ClearsTheRemovalFlag()
+    {
+        // Arrange: the same guarantee for a LazyLibrarian reset that never went through
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "hash1",
+            Title = "A Book",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        StubProgress(-1);
+        _lazyLibrarianService
+            .ResetItemAsync(Arg.Any<ArrInstance>(), Arg.Any<LazyLibrarianQueueItem>())
+            .Returns(Task.FromException<bool>(new Exception("lazylibrarian is down")));
+
+        // Act
+        await Should.ThrowAsync<Exception>(
+            () => _queueItemRemover.RemoveQueueItemAsync(CreateLazyLibrarianRequest(removedFromClient: true)));
+
+        // Assert
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "hash1");
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
     public async Task RemoveQueueItemAsync_WhenNonHttpError_Rethrows()
     {
         // Arrange
@@ -588,6 +701,7 @@ public class QueueItemRemoverTests : IDisposable
     [InlineData(DeleteReason.SlowSpeed)]
     [InlineData(DeleteReason.SlowTime)]
     [InlineData(DeleteReason.DownloadingMetadata)]
+    [InlineData(DeleteReason.Errored)]
     public async Task RemoveQueueItemAsync_PassesCorrectDeleteReason(DeleteReason deleteReason)
     {
         // Arrange
@@ -647,6 +761,170 @@ public class QueueItemRemoverTests : IDisposable
 
     #endregion
 
+    #region Dry Run
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_DeleteSent_MarksDownloadRemoved()
+    {
+        // Arrange: the delete was sent
+        _arrClient
+            .DeleteQueueItemAsync(Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
+            .Returns(true);
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "abc123def456",
+            Title = "Test Record",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "abc123def456");
+        item.IsRemoved.ShouldBeTrue();
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_DeleteSkipped_LeavesTheDownloadUnmarked()
+    {
+        // Arrange: dry run skipped the delete
+        _arrClient
+            .DeleteQueueItemAsync(Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
+            .Returns(false);
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "abc123def456",
+            Title = "Test Record",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert: the removal flag stays set
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "abc123def456");
+        item.IsRemoved.ShouldBeFalse();
+        item.IsMarkedForRemoval.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_DeleteSentWhileDryRunFlagIsSet_StillMarksDownloadRemoved()
+    {
+        // Arrange: dry run turned on after the delete was sent
+        _dryRunInterceptor.IsDryRunEnabled().Returns(true);
+        _arrClient
+            .DeleteQueueItemAsync(Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
+            .Returns(true);
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "abc123def456",
+            Title = "Test Record",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "abc123def456");
+        item.IsRemoved.ShouldBeTrue();
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_LazyLibrarian_ResetSent_MarksDownloadRemoved()
+    {
+        // Arrange
+        _lazyLibrarianService
+            .ResetItemAsync(Arg.Any<ArrInstance>(), Arg.Any<LazyLibrarianQueueItem>())
+            .Returns(true);
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "hash1",
+            Title = "A Book",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        StubProgress(-1);
+        QueueItemRemoveRequest request = CreateLazyLibrarianRequest(removedFromClient: true);
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "hash1");
+        item.IsRemoved.ShouldBeTrue();
+        item.IsMarkedForRemoval.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_LazyLibrarian_ResetSkipped_LeavesTheDownloadUnmarked()
+    {
+        // Arrange: dry run skipped every reset
+        _lazyLibrarianService
+            .ResetItemAsync(Arg.Any<ArrInstance>(), Arg.Any<LazyLibrarianQueueItem>())
+            .Returns(false);
+        _eventsContext.DownloadItems.Add(new DownloadItem
+        {
+            DownloadId = "hash1",
+            Title = "A Book",
+            IsMarkedForRemoval = true,
+        });
+        await _eventsContext.SaveChangesAsync();
+
+        StubProgress(-1);
+        QueueItemRemoveRequest request = CreateLazyLibrarianRequest(removedFromClient: true);
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        DownloadItem item = await _eventsContext.DownloadItems.AsNoTracking()
+            .FirstAsync(x => x.DownloadId == "hash1");
+        item.IsRemoved.ShouldBeFalse();
+        item.IsMarkedForRemoval.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task RemoveQueueItemAsync_DeleteSkipped_StillQueuesTheSearch()
+    {
+        // Arrange: dry run skipped the delete
+        _arrClient
+            .DeleteQueueItemAsync(Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<DeleteReason>())
+            .Returns(false);
+        QueueItemRemoveRequest request = CreateRemoveRequest();
+
+        // Act
+        await _queueItemRemover.RemoveQueueItemAsync(request);
+
+        // Assert
+        await _arrClient.Received(1).DeleteQueueItemAsync(
+            Arg.Any<ArrInstance>(),
+            Arg.Any<QueueRecord>(),
+            Arg.Any<bool>(),
+            Arg.Any<bool>(),
+            Arg.Any<DeleteReason>());
+        _eventsContext.SearchQueue.Count().ShouldBe(1);
+    }
+
+    #endregion
+
     #region Helper Methods
 
     private QueueItemRemoveRequest CreateRemoveRequest(
@@ -671,7 +949,8 @@ public class QueueItemRemoverTests : IDisposable
             },
             DeleteReason = deleteReason,
             SkipSearch = skipSearch,
-            JobRunId = _jobRunId
+            JobRunId = _jobRunId,
+            IsDryRun = false,
         };
     }
 
@@ -683,6 +962,7 @@ public class QueueItemRemoverTests : IDisposable
             InstanceType.Radarr => TestDataContextFactory.AddRadarrInstance(_dataContext),
             InstanceType.Lidarr => TestDataContextFactory.AddLidarrInstance(_dataContext),
             InstanceType.Readarr => TestDataContextFactory.AddReadarrInstance(_dataContext),
+            InstanceType.Chaptarr => TestDataContextFactory.AddChaptarrInstance(_dataContext),
             InstanceType.Whisparr => TestDataContextFactory.AddWhisparrInstance(_dataContext),
             InstanceType.LazyLibrarian => TestDataContextFactory.AddLazyLibrarianInstance(_dataContext),
             _ => TestDataContextFactory.AddSonarrInstance(_dataContext),

@@ -17,6 +17,7 @@ export class NumberInputComponent {
   private readonly docs = inject(DocumentationService);
 
   protected readonly controlId = generateControlId('app-number');
+  protected readonly messageId = `${this.controlId}-message`;
 
   label = input<string>();
   featureId = input<string>();
@@ -25,6 +26,8 @@ export class NumberInputComponent {
   min = input<number>();
   max = input<number>();
   step = input(1);
+  /** Sentinel below the usable range (e.g. -1 for "disabled"); values between it and 0 are skipped. */
+  offValue = input<number>();
   suffix = input<string>();
   error = input<string>();
   hint = input<string>();
@@ -32,6 +35,8 @@ export class NumberInputComponent {
   value = model<number | null>(null);
 
   blurred = output<FocusEvent>();
+  /** Signal Forms listens to this to flip the field's touched state. */
+  touch = output<void>();
 
   onInput(event: Event): void {
     const target = event.target as HTMLInputElement;
@@ -54,11 +59,22 @@ export class NumberInputComponent {
       if (maxVal != null) {
         clamped = Math.min(clamped, maxVal);
       }
+      clamped = this.snapOutOfGap(clamped);
       if (clamped !== current) {
         this.value.set(clamped);
       }
     }
     this.blurred.emit(event);
+    this.touch.emit();
+  }
+
+  /** Pulls a value sitting in the unusable gap onto whichever edge is closer. */
+  private snapOutOfGap(value: number): number {
+    const off = this.offValue();
+    if (off == null || value <= off || value >= 0) {
+      return value;
+    }
+    return value <= off / 2 ? off : 0;
   }
 
   private stepDecimals(): number {
@@ -75,8 +91,16 @@ export class NumberInputComponent {
   decrement(): void { this.applyStep(-1); }
 
   private applyStep(direction: 1 | -1): void {
-    if (this.disabled()) return;
+    if (this.disabled()) {
+      return;
+    }
+    this.touch.emit();
     const current = this.value() ?? 0;
+    const off = this.offValue();
+    if (off != null && direction === 1 && current === off) {
+      this.value.set(0);
+      return;
+    }
     const next = parseFloat((current + direction * this.step()).toFixed(this.stepDecimals()));
     const minVal = this.min();
     const maxVal = this.max();
@@ -86,6 +110,9 @@ export class NumberInputComponent {
     }
     if (maxVal != null) {
       clamped = Math.min(clamped, maxVal);
+    }
+    if (off != null && clamped > off && clamped < 0) {
+      clamped = direction === 1 ? 0 : off;
     }
     this.value.set(clamped);
   }

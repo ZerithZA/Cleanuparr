@@ -10,15 +10,18 @@ public sealed class NotificationService
     private readonly ILogger<NotificationService> _logger;
     private readonly INotificationConfigurationService _configurationService;
     private readonly INotificationProviderFactory _providerFactory;
+    private readonly TimeProvider _timeProvider;
 
     public NotificationService(
         ILogger<NotificationService> logger,
         INotificationConfigurationService configurationService,
-        INotificationProviderFactory providerFactory)
+        INotificationProviderFactory providerFactory,
+        TimeProvider timeProvider)
     {
         _logger = logger;
         _configurationService = configurationService;
         _providerFactory = providerFactory;
+        _timeProvider = timeProvider;
     }
 
     public async Task SendNotificationAsync(NotificationEventType eventType, NotificationContext context)
@@ -29,7 +32,7 @@ public sealed class NotificationService
 
             if (!providers.Any())
             {
-                _logger.LogDebug("No providers configured for event type {eventType}", eventType);
+                _logger.LogDebug("No providers configured for event type {EventType}", eventType);
                 return;
             }
 
@@ -38,21 +41,21 @@ public sealed class NotificationService
                 try
                 {
                     var provider = _providerFactory.CreateProvider(providerConfig);
-                    await provider.SendNotificationAsync(context);
-                    _logger.LogDebug("Notification sent successfully via {providerName}", provider.Name);
+                    await provider.SendNotificationAsync(ForProvider(context, providerConfig));
+                    _logger.LogDebug("Notification sent successfully via {ProviderName}", provider.Name);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to send notification via provider {providerName}", providerConfig.Name);
+                    _logger.LogWarning(ex, "Failed to send notification via provider {ProviderName}", providerConfig.Name);
                 }
             });
 
             await Task.WhenAll(tasks);
-            _logger.LogTrace("Notification sent to {count} providers for event {eventType}", providers.Count, eventType);
+            _logger.LogTrace("Notification sent to {Count} providers for event {EventType}", providers.Count, eventType);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send notifications for event type {eventType}", eventType);
+            _logger.LogError(ex, "Failed to send notifications for event type {EventType}", eventType);
         }
     }
 
@@ -66,7 +69,7 @@ public sealed class NotificationService
             Severity = EventSeverity.Information,
             Data = new Dictionary<string, string>
             {
-                ["Test time"] = DateTimeOffset.UtcNow.ToString("o"),
+                ["Test time"] = _timeProvider.GetUtcNow().ToString("o"),
                 ["Provider type"] = providerConfig.Type.ToString(),
             },
             Image = new Uri(providerConfig.Type is NotificationProviderType.Apprise
@@ -77,13 +80,18 @@ public sealed class NotificationService
         try
         {
             var provider = _providerFactory.CreateProvider(providerConfig);
-            await provider.SendNotificationAsync(testContext);
-            _logger.LogInformation("Test notification sent successfully via {providerName}", providerConfig.Name);
+            await provider.SendNotificationAsync(ForProvider(testContext, providerConfig));
+            _logger.LogInformation("Test notification sent successfully via {ProviderName}", providerConfig.Name);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to send test notification via {providerName}", providerConfig.Name);
+            _logger.LogError(ex, "Failed to send test notification via {ProviderName}", providerConfig.Name);
             throw;
         }
+    }
+
+    private static NotificationContext ForProvider(NotificationContext context, NotificationProviderDto providerConfig)
+    {
+        return providerConfig.IncludeImages ? context : context with { Image = null };
     }
 }

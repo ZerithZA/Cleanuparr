@@ -13,6 +13,7 @@ public class ArrClientFactoryTests
     private readonly IRadarrClient _radarrClient;
     private readonly ILidarrClient _lidarrClient;
     private readonly IReadarrClient _readarrClient;
+    private readonly IChaptarrClient _chaptarrClient;
     private readonly ISportarrClient _sportarrClient;
     private readonly IWhisparrV2Client _whisparrClient;
     private readonly IWhisparrV3Client _whisparrV3Client;
@@ -24,6 +25,7 @@ public class ArrClientFactoryTests
         _radarrClient = Substitute.For<IRadarrClient>();
         _lidarrClient = Substitute.For<ILidarrClient>();
         _readarrClient = Substitute.For<IReadarrClient>();
+        _chaptarrClient = Substitute.For<IChaptarrClient>();
         _sportarrClient = Substitute.For<ISportarrClient>();
         _whisparrClient = Substitute.For<IWhisparrV2Client>();
         _whisparrV3Client = Substitute.For<IWhisparrV3Client>();
@@ -33,6 +35,7 @@ public class ArrClientFactoryTests
             _radarrClient,
             _lidarrClient,
             _readarrClient,
+            _chaptarrClient,
             _sportarrClient,
             _whisparrClient,
             _whisparrV3Client
@@ -82,6 +85,16 @@ public class ArrClientFactoryTests
     }
 
     [Fact]
+    public void GetClient_Chaptarr_ReturnsChaptarrClient()
+    {
+        // Act
+        IArrClient result = _factory.GetClient(InstanceType.Chaptarr, 0);
+
+        // Assert
+        result.ShouldBeSameAs(_chaptarrClient);
+    }
+
+    [Fact]
     public void GetClient_Sportarr_ReturnsSportarrClient()
     {
         // Act
@@ -119,15 +132,13 @@ public class ArrClientFactoryTests
     }
 
     [Fact]
-    public void GetClient_UnsupportedType_ThrowsNotImplementedException()
+    public void GetClient_UnknownType_ThrowsNotImplementedException()
     {
-        // Arrange
-        var unsupportedType = (InstanceType)999;
+        // A rolled-back build reads an arr type it does not know as the sentinel.
+        var exception = Should.Throw<NotImplementedException>(() => _factory.GetClient(InstanceType.Unknown, 0f));
 
-        // Act & Assert
-        var exception = Should.Throw<NotImplementedException>(() => _factory.GetClient(unsupportedType, 0f));
         exception.Message.ShouldContain("not yet supported");
-        exception.Message.ShouldContain("999");
+        exception.Message.ShouldContain(nameof(InstanceType.Unknown));
     }
 
     [Theory]

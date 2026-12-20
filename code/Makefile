@@ -73,20 +73,12 @@ endif
 
 docker-build:
 ifndef tag
-	$(error tag is required. Usage: make docker-build tag=latest version=1.0.0 user=... pat=...)
+	$(error tag is required. Usage: make docker-build tag=latest version=1.0.0)
 endif
 ifndef version
-	$(error version is required. Usage: make docker-build tag=latest version=1.0.0 user=... pat=...)
-endif
-ifndef user
-	$(error user is required. Usage: make docker-build tag=latest version=1.0.0 user=... pat=...)
-endif
-ifndef pat
-	$(error pat is required. Usage: make docker-build tag=latest version=1.0.0 user=... pat=...)
+	$(error version is required. Usage: make docker-build tag=latest version=1.0.0)
 endif
 	DOCKER_BUILDKIT=1 docker build \
 		--build-arg VERSION=$(version) \
-		--build-arg PACKAGES_USERNAME=$(user) \
-		--build-arg PACKAGES_PAT=$(pat) \
 		-t cleanuparr:$(tag) \
 		.

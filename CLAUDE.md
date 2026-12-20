@@ -22,7 +22,7 @@ Cleanuparr is a tool for automating the cleanup of unwanted or blocked files in 
 - Missing and upgrade search
 - Orphaned download cleanup with cross-seed support
 - Authentication (OIDC, 2FA)
-- Notification providers (Apprise, Discord, Gotify, Notifiarr, Ntfy, Pushover, Telegram)
+- Notification providers (Apprise, Discord, Email, Gotify, Notifiarr, Ntfy, Pushover, Telegram, Webhook)
 
 ## Architecture & Tech Stack
 
@@ -38,7 +38,7 @@ Cleanuparr is a tool for automating the cleanup of unwanted or blocked files in 
 - **Database**: SQLite with Entity Framework Core
   - Three separate contexts: `DataContext`, `EventsContext`, `UsersContext`
 - **Key Libraries**:
-  - MassTransit (messaging)
+  - System.Threading.Channels (in-process queues)
   - Quartz.NET (scheduling)
   - Serilog (logging)
   - SignalR (real-time communication)
@@ -119,7 +119,8 @@ Cleanuparr/
 - **Frontend**: Vitest via the `@angular/build:unit-test` builder in jsdom (`cd code/frontend && npm test`). Specs live next to the source as `{feature}.component.spec.ts`
 - Vitest globals are enabled in `tsconfig.spec.json`, so do NOT import `describe`/`it`/`expect`/`vi`
 - `angular.json` sets `skipTests: true` for all schematics, so `ng generate` never creates a spec. Write them by hand
-- Test components through `TestBed.createComponent` and the rendered DOM. For inputs/outputs, declare a standalone host component in the spec. Stub API classes with a plain object of methods returning `of(...)`, never mock `HttpClient` or use `provideHttpClientTesting`
+- Test components through `TestBed.createComponent` and the rendered DOM. For inputs/outputs, declare a standalone host component in the spec. In a **component** spec, stub the API class with a plain object of methods returning `of(...)`, never `HttpClient`
+- A spec for an **api class itself** (`{feature}.api.spec.ts`) is the one exception: override the `HttpClient` token with `vi.fn()` stubs and assert the URL and body, as `events.api.spec.ts` and `account.api.spec.ts` do. `provideHttpClientTesting` is banned everywhere
 - Keep stub observables synchronous: an `rxResource` fed by `of(...)` resolves inside one `fixture.detectChanges()`, an async source needs `await fixture.whenStable()`
 - Call `fixture.detectChanges()` after every interaction (zoneless + OnPush). For a bare `effect()`, use `TestBed.runInInjectionContext()` then `TestBed.tick()`
 
@@ -211,5 +212,5 @@ make migrate-users name=YourMigrationName
 - **Sidebar** stays dark purple in both themes - uses sidebar-specific CSS variables
 - The project uses **Clean Architecture** - respect layer boundaries
 - **Settings dirty tracking** uses JSON snapshot comparison (`buildSnapshot()` + `hasPendingChanges()`) — keep this even with Signal Forms; Signal Forms `dirty()` means "touched", not "differs from saved"
-- **Resource API** (`rxResource`): `value()` throws in the error state — always set a `defaultValue` (lists) or guard with `hasValue()` before reading
+- **Resource API** (`rxResource`): `value()` throws in the error state, even with a `defaultValue`. Guard every read: `r.hasValue() ? r.value() : fallback`
 - **Signal Forms** (`[formField]`) owns `min`/`max`/`disabled`/`required` — set these via schema validators, not template bindings. Custom controls satisfy the contract via `model()` signals (`chip-input` exposes a `value` model; `size-input`'s numeric-min input is named `minValue` to avoid clashing with the field min)

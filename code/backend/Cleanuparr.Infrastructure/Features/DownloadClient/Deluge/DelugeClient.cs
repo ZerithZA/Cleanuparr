@@ -89,37 +89,6 @@ public sealed class DelugeClient
 
         return id is { ValueKind: JsonValueKind.String } hostId ? hostId.GetString() : null;
     }
-
-    public async Task<List<DelugeTorrent>> ListTorrents(Dictionary<string, string>? filters = null)
-    {
-        filters ??= new Dictionary<string, string>();
-        var keys = typeof(DelugeTorrent).GetAllJsonPropertyFromType();
-        Dictionary<string, DelugeTorrent>? result =
-            await SendRequest<Dictionary<string, DelugeTorrent>>("core.get_torrents_status", filters, keys);
-        return result?.Values.ToList() ?? [];
-    }
-
-    public async Task<List<DelugeTorrentExtended>> ListTorrentsExtended(Dictionary<string, string>? filters = null)
-    {
-        filters ??= new Dictionary<string, string>();
-        var keys = typeof(DelugeTorrentExtended).GetAllJsonPropertyFromType();
-        Dictionary<string, DelugeTorrentExtended>? result =
-            await SendRequest<Dictionary<string, DelugeTorrentExtended>>("core.get_torrents_status", filters, keys);
-        return result?.Values.ToList() ?? [];
-    }
-
-    public async Task<DelugeTorrent?> GetTorrent(string hash)
-    {
-        List<DelugeTorrent> torrents = await ListTorrents(new Dictionary<string, string>() { { "hash", hash } });
-        return torrents.FirstOrDefault();
-    }
-
-    public async Task<DelugeTorrentExtended?> GetTorrentExtended(string hash)
-    {
-        List<DelugeTorrentExtended> torrents =
-            await ListTorrentsExtended(new Dictionary<string, string> { { "hash", hash } });
-        return torrents.FirstOrDefault();
-    }
     
     public async Task<DownloadStatus?> GetTorrentStatus(string hash)
     {
@@ -188,6 +157,33 @@ public sealed class DelugeClient
         List<List<JsonElement>?>? failures =
             await SendRequest<List<List<JsonElement>?>?>("core.remove_torrents", hashes, removeData);
 
+        ThrowOnFailures(failures, "remove");
+    }
+
+    /// <summary>
+    /// Pauses the torrents in Deluge.
+    /// </summary>
+    /// <remarks>
+    /// Answers like <see cref="DeleteTorrents"/> does.
+    /// </remarks>
+    public async Task PauseTorrents(List<string> hashes)
+    {
+        List<List<JsonElement>?>? failures =
+            await SendRequest<List<List<JsonElement>?>?>("core.pause_torrents", hashes);
+
+        ThrowOnFailures(failures, "pause");
+    }
+
+    public async Task ResumeTorrents(List<string> hashes)
+    {
+        List<List<JsonElement>?>? failures =
+            await SendRequest<List<List<JsonElement>?>?>("core.resume_torrents", hashes);
+
+        ThrowOnFailures(failures, "resume");
+    }
+
+    private static void ThrowOnFailures(List<List<JsonElement>?>? failures, string action)
+    {
         List<string> errors = [];
 
         foreach (List<JsonElement>? failure in failures ?? [])
@@ -206,7 +202,7 @@ public sealed class DelugeClient
         if (errors.Count > 0)
         {
             throw new DelugeClientException(
-                $"Deluge did not remove {errors.Count} torrent(s) | {string.Join(" | ", errors)}");
+                $"Deluge did not {action} {errors.Count} torrent(s) | {string.Join(" | ", errors)}");
         }
     }
 

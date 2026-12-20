@@ -1,21 +1,27 @@
-﻿using Cleanuparr.Infrastructure.Events.Interfaces;
+﻿using System.Threading.Channels;
+using Cleanuparr.Domain.Enums;
+using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadCleaner.Services;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.Files;
 using Cleanuparr.Infrastructure.Features.Jobs;
 using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Infrastructure.Features.Ollama;
+using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Interceptors;
+using Cleanuparr.Infrastructure.Services;
+using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence;
-using MassTransit;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Time.Testing;
 using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using NSubstitute;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 
 namespace Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
 
@@ -27,15 +33,19 @@ public class JobHandlerFixture : IDisposable
     public DataContext DataContext { get; private set; }
     public EventsContext EventsContext { get; private set; }
     public MemoryCache Cache { get; private set; }
-    public IBus MessageBus { get; private set; }
+    public Channel<QueueItemRemoveRequest> RemovalQueue { get; private set; }
     public IArrClientFactory ArrClientFactory { get; private set; }
-    public IArrQueueIterator ArrQueueIterator { get; private set; }
+    public IArrQueueReader ArrQueueReader { get; private set; }
     public IDownloadServiceFactory DownloadServiceFactory { get; private set; }
     public IEventPublisher EventPublisher { get; private set; }
     public IBlocklistProvider BlocklistProvider { get; private set; }
     public IHardLinkFileService HardLinkFileService { get; private set; }
     public IDryRunInterceptor DryRunInterceptor { get; private set; }
     public ILazyLibrarianService LazyLibrarianService { get; private set; }
+    public IForceImportService ForceImportService { get; private set; }
+
+    public IQueueCheckService QueueCheckService { get; private set; }
+    public IFileBlockingService FileBlockingService { get; private set; }
     public ILazyLibrarianEvaluator LazyLibrarianServiceQC { get; private set; }
     public ILazyLibrarianEvaluator LazyLibrarianServiceCB { get; private set; }
     public FakeTimeProvider TimeProvider { get; private set; }
@@ -43,6 +53,7 @@ public class JobHandlerFixture : IDisposable
     public IUnlinkedDownloadsService UnlinkedService { get; private set; }
     public IDeadTorrentService DeadTorrentService { get; private set; }
     public IOrphanedFilesCleanupService OrphanedFilesService { get; private set; }
+    public ISeedingRuleEvaluator SeedingRuleEvaluator { get; private set; }
     public ILogger<SeedingRulesCleanupService> SeedingRulesLogger { get; private set; }
     public ILogger<UnlinkedDownloadsService> UnlinkedLogger { get; private set; }
     public ILogger<OrphanedFilesCleanupService> OrphanedFilesLogger { get; private set; }
@@ -54,15 +65,26 @@ public class JobHandlerFixture : IDisposable
         DataContext = TestDataContextFactory.Create();
         EventsContext = TestDataContextFactory.CreateEvents();
         Cache = new MemoryCache(new MemoryCacheOptions());
-        MessageBus = Substitute.For<IBus>();
+        RemovalQueue = Channel.CreateUnbounded<QueueItemRemoveRequest>();
         ArrClientFactory = Substitute.For<IArrClientFactory>();
-        ArrQueueIterator = Substitute.For<IArrQueueIterator>();
+        ArrQueueReader = Substitute.For<IArrQueueReader>();
         DownloadServiceFactory = Substitute.For<IDownloadServiceFactory>();
         EventPublisher = Substitute.For<IEventPublisher>();
         BlocklistProvider = Substitute.For<IBlocklistProvider>();
         HardLinkFileService = Substitute.For<IHardLinkFileService>();
         DryRunInterceptor = Substitute.For<IDryRunInterceptor>();
         LazyLibrarianService = Substitute.For<ILazyLibrarianService>();
+        ForceImportService = Substitute.For<IForceImportService>();
+        QueueCheckService = new QueueCheckService(
+            Substitute.For<ILogger<QueueCheckService>>(),
+            Substitute.For<IStriker>(),
+            Substitute.For<IQueueRuleEvaluator>(),
+            Substitute.For<IDryRunInterceptor>());
+        FileBlockingService = new FileBlockingService(
+            Substitute.For<ILogger<FileBlockingService>>(),
+            Substitute.For<IFilenameEvaluator>(),
+            Substitute.For<IBlocklistProvider>(),
+            Substitute.For<IDryRunInterceptor>());
         LazyLibrarianServiceQC = Substitute.For<ILazyLibrarianEvaluator>();
         LazyLibrarianServiceCB = Substitute.For<ILazyLibrarianEvaluator>();
         TimeProvider = new FakeTimeProvider();
@@ -87,14 +109,26 @@ public class JobHandlerFixture : IDisposable
         SeedingRulesLogger = Substitute.For<ILogger<SeedingRulesCleanupService>>();
         UnlinkedLogger = Substitute.For<ILogger<UnlinkedDownloadsService>>();
         OrphanedFilesLogger = Substitute.For<ILogger<OrphanedFilesCleanupService>>();
-        SeedingRulesService = new SeedingRulesCleanupService(SeedingRulesLogger, DataContext);
-        UnlinkedService = new UnlinkedDownloadsService(UnlinkedLogger, DataContext, HardLinkFileService);
+        SeedingRuleEvaluator = Substitute.For<ISeedingRuleEvaluator>();
+        SeedingRulesService = new SeedingRulesCleanupService(
+            SeedingRulesLogger,
+            DataContext,
+            SeedingRuleEvaluator,
+            DryRunInterceptor,
+            EventPublisher,
+            TimeProvider);
+        UnlinkedService = new UnlinkedDownloadsService(
+            UnlinkedLogger,
+            DataContext,
+            HardLinkFileService,
+            new CategoryChangeService(DryRunInterceptor, EventPublisher));
         DeadTorrentService = Substitute.For<IDeadTorrentService>();
         OrphanedFilesService = new OrphanedFilesCleanupService(
             OrphanedFilesLogger,
             DataContext,
             TimeProvider,
-            DryRunInterceptor);
+            DryRunInterceptor,
+            EventPublisher);
     }
 
     private void SetupDefaultBehaviors()
@@ -116,15 +150,17 @@ public class JobHandlerFixture : IDisposable
     /// <summary>
     /// Creates a mock download service
     /// </summary>
-    public IDownloadService CreateMockDownloadService(string clientName = "Test Client")
+    public IMockDownloadService CreateMockDownloadService(
+        string clientName = "Test Client",
+        Domain.Enums.DownloadClientTypeName typeName = Domain.Enums.DownloadClientTypeName.qBittorrent)
     {
-        var mock = Substitute.For<IDownloadService>();
+        var mock = Substitute.For<IMockDownloadService>();
         mock.ClientConfig.Returns(new Cleanuparr.Persistence.Models.Configuration.DownloadClientConfig
         {
             Id = Guid.NewGuid(),
             Name = clientName,
-            Type = Domain.Enums.DownloadClientType.Torrent,
-            TypeName = Domain.Enums.DownloadClientTypeName.qBittorrent,
+            Type = typeName.ClientType(),
+            TypeName = typeName,
             Enabled = true,
             Host = new Uri("http://localhost:8080")
         });
@@ -160,14 +196,15 @@ public class JobHandlerFixture : IDisposable
     {
         SubstituteHelper.ClearPendingArgSpecs();
         // Recreate all substitutes to clear received call state
-        MessageBus = Substitute.For<IBus>();
+        RemovalQueue = Channel.CreateUnbounded<QueueItemRemoveRequest>();
         ArrClientFactory = Substitute.For<IArrClientFactory>();
-        ArrQueueIterator = Substitute.For<IArrQueueIterator>();
+        ArrQueueReader = Substitute.For<IArrQueueReader>();
         DownloadServiceFactory = Substitute.For<IDownloadServiceFactory>();
         EventPublisher = Substitute.For<IEventPublisher>();
         BlocklistProvider = Substitute.For<IBlocklistProvider>();
         HardLinkFileService = Substitute.For<IHardLinkFileService>();
         DryRunInterceptor = Substitute.For<IDryRunInterceptor>();
+        ForceImportService = Substitute.For<IForceImportService>();
         Cache.Clear();
         TimeProvider = new FakeTimeProvider();
         AiImportBudget = Substitute.For<IAiImportBudget>();

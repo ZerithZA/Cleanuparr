@@ -3,12 +3,14 @@ import { form, required, min, max, maxLength, validate, disabled, FormField } fr
 import {
   ModalComponent, InputComponent, ToggleComponent, NumberInputComponent,
   SelectComponent, SizeInputComponent, ButtonComponent,
-  type SelectOption, type SizeUnit,
+  type SizeUnit,
 } from '@ui';
 import { QueueCleanerApi } from '@core/api/queue-cleaner.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { SlowRule, CreateSlowRuleDto } from '@shared/models/queue-rule.model';
-import { TorrentPrivacyType } from '@shared/models/enums';
+import { QueueRuleContentType, TorrentPrivacyType } from '@shared/models/enums';
+import { PRIVACY_TYPE_OPTIONS, CONTENT_TYPE_OPTIONS } from './queue-rule-options';
 
 interface SlowRuleFormModel {
   name: string;
@@ -17,6 +19,7 @@ interface SlowRuleFormModel {
   minSpeed: string;
   maxTimeHours: number | null;
   privacyType: TorrentPrivacyType;
+  contentType: QueueRuleContentType;
   minCompletion: number | null;
   maxCompletion: number | null;
   ignoreAboveSize: string;
@@ -25,12 +28,6 @@ interface SlowRuleFormModel {
   deletePrivate: boolean;
   changeCategory: boolean;
 }
-
-const PRIVACY_TYPE_OPTIONS: SelectOption[] = [
-  { label: 'Public', value: TorrentPrivacyType.Public },
-  { label: 'Private', value: TorrentPrivacyType.Private },
-  { label: 'Both', value: TorrentPrivacyType.Both },
-];
 
 @Component({
   selector: 'app-slow-rule-modal',
@@ -52,6 +49,7 @@ export class SlowRuleModalComponent {
   readonly saved = output<void>();
 
   readonly privacyTypeOptions = PRIVACY_TYPE_OPTIONS;
+  readonly contentTypeOptions = CONTENT_TYPE_OPTIONS;
   readonly speedUnits: SizeUnit[] = [
     { label: 'KB/s', value: 'KB' },
     { label: 'MB/s', value: 'MB' },
@@ -70,7 +68,8 @@ export class SlowRuleModalComponent {
 
   private readonly defaults: SlowRuleFormModel = {
     name: '', enabled: true, maxStrikes: 3, minSpeed: '', maxTimeHours: 0,
-    privacyType: TorrentPrivacyType.Both, minCompletion: 0, maxCompletion: 100,
+    privacyType: TorrentPrivacyType.Both, contentType: QueueRuleContentType.All,
+    minCompletion: 0, maxCompletion: 100,
     ignoreAboveSize: '', resetOnProgress: false, ignoreWhileAltSpeedActive: true,
     deletePrivate: false, changeCategory: false,
   };
@@ -96,6 +95,12 @@ export class SlowRuleModalComponent {
     disabled(p.deletePrivate, () => this.model().privacyType === TorrentPrivacyType.Public);
   });
 
+  /** The range error sits on Max, so editing Min alone must reveal it too. */
+  readonly completionError = computed(() => {
+    const touched = this.form.minCompletion().touched() || this.form.maxCompletion().touched();
+    return touched ? this.form.maxCompletion().errors()[0]?.message : undefined;
+  });
+
   constructor() {
     // Populate the form from the input rule (or defaults) each time the modal opens.
     effect(() => {
@@ -111,6 +116,7 @@ export class SlowRuleModalComponent {
           minSpeed: r.minSpeed,
           maxTimeHours: r.maxTimeHours,
           privacyType: r.privacyType,
+          contentType: r.contentType,
           minCompletion: r.minCompletionPercentage,
           maxCompletion: r.maxCompletionPercentage,
           ignoreAboveSize: r.ignoreAboveSize ?? '',
@@ -120,6 +126,7 @@ export class SlowRuleModalComponent {
           changeCategory: r.changeCategory ?? false,
         } : { ...this.defaults };
         this.model.set(next);
+        this.form().reset();
         this.openSnapshot.set(JSON.stringify(next));
       });
     });
@@ -136,6 +143,7 @@ export class SlowRuleModalComponent {
 
   save(): void {
     if (this.form().invalid()) {
+      this.form().markAsTouched();
       return;
     }
 
@@ -146,6 +154,7 @@ export class SlowRuleModalComponent {
       enabled: m.enabled,
       maxStrikes: m.maxStrikes ?? 3,
       privacyType: m.privacyType,
+      contentType: m.contentType,
       minCompletionPercentage: m.minCompletion ?? 0,
       maxCompletionPercentage: m.maxCompletion ?? 100,
       resetStrikesOnProgress: m.resetOnProgress,
@@ -170,8 +179,8 @@ export class SlowRuleModalComponent {
         this.visible.set(false);
         this.saved.emit();
       },
-      error: (e: Error) => {
-        this.toast.error(e.message);
+      error: (err: ApiError) => {
+        this.toast.error(err.message);
         this.saving.set(false);
       },
     });

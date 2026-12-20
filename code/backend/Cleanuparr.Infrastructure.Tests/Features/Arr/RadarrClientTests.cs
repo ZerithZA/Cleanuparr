@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using Cleanuparr.Domain.Entities.Arr;
+using Cleanuparr.Domain.Entities.Arr.ManualImport;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr;
@@ -115,6 +116,45 @@ public class RadarrClientTests
     {
         var record = new QueueRecord { Id = 1, Title = "t", DownloadId = "h", Protocol = "torrent", MovieId = 0 };
         _client.HasContentId(record).ShouldBeFalse();
+    }
+
+    #endregion
+
+    #region IsUpgrade
+
+    [Fact]
+    public void IsUpgrade_MovieFileIdSet_ReturnsTrue()
+    {
+        var record = new QueueRecord { Movie = new QueueMovie { MovieFileId = 12 } };
+        _client.IsUpgrade([record]).ShouldBe(true);
+    }
+
+    [Fact]
+    public void IsUpgrade_MovieFileIdZero_ReturnsFalse()
+    {
+        var record = new QueueRecord { Movie = new QueueMovie { MovieFileId = 0 } };
+        _client.IsUpgrade([record]).ShouldBe(false);
+    }
+
+    [Fact]
+    public void IsUpgrade_RecordMissingMovie_ReturnsFalse()
+    {
+        var record = new QueueRecord { Movie = null };
+        _client.IsUpgrade([record]).ShouldBe(false);
+    }
+
+    [Fact]
+    public void IsUpgrade_NoRecords_ReturnsNull()
+    {
+        _client.IsUpgrade([]).ShouldBeNull();
+    }
+
+    [Fact]
+    public void IsUpgrade_MixedRecords_ReturnsNull()
+    {
+        var withFile = new QueueRecord { Movie = new QueueMovie { MovieFileId = 12 } };
+        var withoutFile = new QueueRecord { Movie = new QueueMovie { MovieFileId = 0 } };
+        _client.IsUpgrade([withFile, withoutFile]).ShouldBeNull();
     }
 
     #endregion
@@ -253,6 +293,40 @@ public class RadarrClientTests
 
     #endregion
 
+    #region GetCommandStatusAsync / GetCommandsAsync
+
+    [Fact]
+    public async Task GetCommandStatusAsync_UsesV3CommandPath()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(
+            new ArrCommandStatus(42, ArrCommandState.Completed, null))));
+
+        // Act
+        await _client.GetCommandStatusAsync(_arrInstance, 42);
+
+        // Assert
+        var request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/command/42");
+    }
+
+    [Fact]
+    public async Task GetCommandsAsync_UsesV3CommandPath()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(
+            new List<ArrCommandStatus> { new(1, ArrCommandState.Started, null) })));
+
+        // Act
+        await _client.GetCommandsAsync(_arrInstance);
+
+        // Assert
+        var request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/command");
+    }
+
+    #endregion
+
     #region StreamAllMoviesAsync / GetAllTagsAsync / GetQualityProfilesAsync / GetMovieFileScoresAsync
 
     [Fact]
@@ -261,7 +335,7 @@ public class RadarrClientTests
         // Arrange
         _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(new[]
         {
-            new SearchableMovie { Id = 1, Title = "Movie", QualityProfileId = 1 },
+            new SearchableMovie { Id = 1, Title = "Movie", QualityProfileId = 1, IsAvailable = true },
         })));
 
         // Act
@@ -274,6 +348,7 @@ public class RadarrClientTests
         // Assert
         movies.Count.ShouldBe(1);
         movies[0].Title.ShouldBe("Movie");
+        movies[0].IsAvailable.ShouldBeTrue();
         var request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
         request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/movie");
     }
@@ -400,6 +475,247 @@ public class RadarrClientTests
         DownloadId = id.ToString(),
         Protocol = "torrent",
     };
+
+    #region Force import
+
+    [Fact]
+    public async Task GetManualImportCandidatesAsync_ReadsTheFlatMovieIdRadarrSends()
+    {
+        // Arrange: Radarr 6 puts the movie id on the candidate, with no nested movie
+        const string body = """
+            [
+              {
+                "path": "/downloads/movie.mkv",
+                "relativePath": "movie.mkv",
+                "downloadId": "HASH",
+                "movieId": 1,
+                "indexerFlags": 0,
+                "releaseGroup": "GROUP",
+                "quality": { "quality": { "id": 3 } },
+                "languages": [ { "id": 1 } ],
+                "rejections": [ { "reason": "Unable to determine if file is a sample", "type": "permanent" } ]
+              }
+            ]
+            """;
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+        }));
+
+        // Act
+        List<ManualImportCandidate> candidates = await _client.GetManualImportCandidatesAsync(_arrInstance, "HASH");
+
+        // Assert
+        ManualImportCandidate candidate = candidates.ShouldHaveSingleItem();
+        candidate.Movie.ShouldBeNull();
+        candidate.ResolvedMovieId.ShouldBe(1);
+
+        HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/manualimport");
+        request.RequestUri.Query.ShouldBe("?downloadId=HASH&filterExistingFiles=true");
+    }
+
+    [Fact]
+    public void MapCandidate_FlatMovieIdMatches_BuildsTheMoviePayload()
+    {
+        // Arrange
+        QueueRecord record = new() { MovieId = 1, DownloadId = "HASH", Title = "movie" };
+        ManualImportCandidate candidate = new()
+        {
+            Path = "/downloads/movie.mkv",
+            DownloadId = "HASH",
+            ReleaseGroup = "GROUP",
+            MovieId = 1,
+        };
+
+        // Act
+        ManualImportFile? file = _client.MapCandidate(record, candidate);
+
+        // Assert
+        file.ShouldNotBeNull();
+        file.MovieId.ShouldBe(1);
+        file.SeriesId.ShouldBeNull();
+        file.EpisodeIds.ShouldBeNull();
+        file.ReleaseGroup.ShouldBe("GROUP");
+    }
+
+    [Fact]
+    public void MapCandidate_NestedMovieMatches_BuildsTheMoviePayload()
+    {
+        // Arrange: an older build nests the movie
+        QueueRecord record = new() { MovieId = 1, DownloadId = "HASH", Title = "movie" };
+        ManualImportCandidate candidate = new() { Movie = new ManualImportRef { Id = 1 } };
+
+        // Act, Assert
+        _client.MapCandidate(record, candidate)!.MovieId.ShouldBe(1);
+    }
+
+    [Fact]
+    public void MapCandidate_OtherMovie_ReturnsNull()
+    {
+        // Arrange
+        QueueRecord record = new() { MovieId = 1, DownloadId = "HASH", Title = "movie" };
+
+        // Act, Assert
+        _client.MapCandidate(record, new ManualImportCandidate { MovieId = 2 }).ShouldBeNull();
+    }
+
+    [Fact]
+    public void MapCandidate_NoMovieId_ReturnsNull()
+    {
+        // Arrange
+        QueueRecord record = new() { MovieId = 1, DownloadId = "HASH", Title = "movie" };
+
+        // Act, Assert
+        _client.MapCandidate(record, new ManualImportCandidate()).ShouldBeNull();
+    }
+
+    [Fact]
+    public void SupportsForceImport_IsTrue()
+    {
+        _client.SupportsForceImport.ShouldBeTrue();
+    }
+
+    #endregion
+
+    #region GetRecentlyGrabbedMovieIdsAsync
+
+    [Fact]
+    public async Task GetRecentlyGrabbedMovieIdsAsync_BuildsExpectedUri()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(Array.Empty<object>())));
+        DateTimeOffset since = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        // Act
+        await _client.GetRecentlyGrabbedMovieIdsAsync(_arrInstance, since);
+
+        // Assert
+        HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/history/since");
+        request.RequestUri.Query.ShouldBe("?date=2026-01-01T00%3A00%3A00.0000000Z&eventType=1");
+    }
+
+    [Fact]
+    public async Task GetRecentlyGrabbedMovieIdsAsync_DropsZeroMovieIds()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(new[]
+        {
+            new { movieId = 1 },
+            new { movieId = 0 },
+        })));
+
+        // Act
+        HashSet<long> ids = await _client.GetRecentlyGrabbedMovieIdsAsync(_arrInstance, DateTimeOffset.UtcNow);
+
+        // Assert
+        ids.ShouldBe([1L]);
+    }
+
+    [Fact]
+    public async Task GetRecentlyGrabbedMovieIdsAsync_NullBody_ReturnsEmpty()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonNullResponse()));
+
+        // Act
+        HashSet<long> ids = await _client.GetRecentlyGrabbedMovieIdsAsync(_arrInstance, DateTimeOffset.UtcNow);
+
+        // Assert
+        ids.ShouldBeEmpty();
+    }
+
+    [Fact]
+    public async Task GetRecentlyGrabbedMovieIdsAsync_TheArrRefused_Throws()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse(HttpStatusCode.InternalServerError);
+
+        // Act, Assert
+        await Should.ThrowAsync<HttpRequestException>(
+            () => _client.GetRecentlyGrabbedMovieIdsAsync(_arrInstance, DateTimeOffset.UtcNow));
+    }
+
+    #endregion
+
+    #region GetMissingMoviesAsync / GetCutoffUnmetMoviesAsync
+
+    [Fact]
+    public async Task GetMissingMoviesAsync_BuildsExpectedUri()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(new ArrPagedResponse<SearchableMovie>())));
+
+        // Act
+        await _client.GetMissingMoviesAsync(_arrInstance, monitored: true);
+
+        // Assert
+        HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/wanted/missing");
+        request.RequestUri.Query.ShouldBe("?page=1&pageSize=1000&monitored=true");
+    }
+
+    [Fact]
+    public async Task GetCutoffUnmetMoviesAsync_MonitoredFalse_BuildsExpectedUri()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) => Task.FromResult(JsonResponse(new ArrPagedResponse<SearchableMovie>())));
+
+        // Act
+        await _client.GetCutoffUnmetMoviesAsync(_arrInstance, monitored: false);
+
+        // Assert
+        HttpRequestMessage request = _httpMessageHandler.CapturedRequests.ShouldHaveSingleItem();
+        request.RequestUri!.AbsolutePath.ShouldBe("/api/v3/wanted/cutoff");
+        request.RequestUri.Query.ShouldBe("?page=1&pageSize=1000&monitored=false");
+    }
+
+    [Fact]
+    public async Task GetMissingMoviesAsync_AccumulatesPagesUntilTotalRecordsReached()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse((_, _) =>
+        {
+            int page = _httpMessageHandler.CapturedRequests.Count;
+            ArrPagedResponse<SearchableMovie> response = page == 1
+                ? new ArrPagedResponse<SearchableMovie>
+                {
+                    TotalRecords = 2,
+                    Records = [new SearchableMovie { Id = 1, Title = "Movie A" }],
+                }
+                : new ArrPagedResponse<SearchableMovie>
+                {
+                    TotalRecords = 2,
+                    Records = [new SearchableMovie { Id = 2, Title = "Movie B" }],
+                };
+            return Task.FromResult(JsonResponse(response));
+        });
+
+        // Act
+        List<SearchableMovie> movies = await _client.GetMissingMoviesAsync(_arrInstance, monitored: true);
+
+        // Assert
+        movies.Count.ShouldBe(2);
+        movies[0].Title.ShouldBe("Movie A");
+        movies[1].Title.ShouldBe("Movie B");
+        _httpMessageHandler.CapturedRequests.Count.ShouldBe(2);
+        _httpMessageHandler.CapturedRequests[1].RequestUri!.Query.ShouldBe("?page=2&pageSize=1000&monitored=true");
+    }
+
+    [Fact]
+    public async Task GetMissingMoviesAsync_TheArrRefused_Throws()
+    {
+        // Arrange
+        _httpMessageHandler.SetupResponse(HttpStatusCode.NotFound);
+
+        // Act, Assert
+        HttpRequestException exception = await Should.ThrowAsync<HttpRequestException>(
+            () => _client.GetMissingMoviesAsync(_arrInstance, monitored: true));
+        exception.StatusCode.ShouldBe(HttpStatusCode.NotFound);
+    }
+
+    #endregion
 
     private static HttpResponseMessage JsonResponse<T>(T body) => new(HttpStatusCode.OK)
     {

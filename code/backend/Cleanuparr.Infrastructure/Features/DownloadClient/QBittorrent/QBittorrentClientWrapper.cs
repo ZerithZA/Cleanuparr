@@ -20,16 +20,16 @@ public sealed class QBittorrentClientWrapper : IQBittorrentClientWrapper
     public Task<ApiVersion> GetApiVersionAsync()
         => _client.GetApiVersionAsync();
 
-    public Task<IReadOnlyList<TorrentInfo>> GetTorrentListAsync(TorrentListQuery query)
+    public Task<IReadOnlyList<TorrentInfo>?> GetTorrentListAsync(TorrentListQuery query)
         => _client.GetTorrentListAsync(query);
 
     public Task<TorrentProperties?> GetTorrentPropertiesAsync(string hash)
         => _client.GetTorrentPropertiesAsync(hash);
 
-    public Task<IReadOnlyList<TorrentContent>> GetTorrentContentsAsync(string hash)
+    public Task<IReadOnlyList<TorrentContent>?> GetTorrentContentsAsync(string hash)
         => _client.GetTorrentContentsAsync(hash);
 
-    public Task<IReadOnlyList<TorrentTracker>> GetTorrentTrackersAsync(string hash)
+    public Task<IReadOnlyList<TorrentTracker>?> GetTorrentTrackersAsync(string hash)
         => _client.GetTorrentTrackersAsync(hash);
 
     public Task<IReadOnlyDictionary<string, Category>> GetCategoriesAsync()
@@ -40,6 +40,12 @@ public sealed class QBittorrentClientWrapper : IQBittorrentClientWrapper
 
     public Task DeleteAsync(IEnumerable<string> hashes, bool deleteDownloadedData)
         => _client.DeleteAsync(hashes, deleteDownloadedData);
+
+    public Task PauseAsync(IEnumerable<string> hashes)
+        => _client.PauseAsync(hashes);
+
+    public Task ResumeAsync(IEnumerable<string> hashes)
+        => _client.ResumeAsync(hashes);
 
     public Task AddTorrentTagAsync(IEnumerable<string> hashes, string tag)
         => _client.AddTorrentTagAsync(hashes, tag);

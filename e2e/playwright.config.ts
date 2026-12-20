@@ -20,6 +20,7 @@ const FOLDERS = [
   'queue-cleaner',
   'regression',
   'seeker',
+  'seeker-fast',
   'signalr',
 ] as const;
 
@@ -52,5 +53,5 @@ export default defineConfig({
     video: 'retain-on-failure',
   },
   projects: FOLDERS.flatMap(projectsFor),
-  reporter: [['html', { open: 'never' }], ['list']],
+  reporter: [['html', { open: 'never' }], ['list'], ['json', { outputFile: 'test-results/results.json' }]],
 });

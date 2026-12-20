@@ -1,4 +1,4 @@
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 using System.ComponentModel.DataAnnotations.Schema;
 using Cleanuparr.Domain.Enums;
 
@@ -18,6 +18,8 @@ public sealed record NotificationConfig
     public NotificationProviderType Type { get; init; }
     
     public bool IsEnabled { get; init; } = true;
+
+    public bool IncludeImages { get; init; } = true;
     
     public bool OnFailedImportStrike { get; init; }
     
@@ -29,11 +31,23 @@ public sealed record NotificationConfig
     
     public bool OnDownloadCleaned { get; init; }
     
+    public bool OnDownloadStopped { get; init; }
+    
     public bool OnCategoryChanged { get; init; }
 
     public bool OnSearchTriggered { get; init; }
 
     public bool OnSearchItemGrabbed { get; init; }
+
+    public bool OnForceImported { get; init; }
+
+    public bool OnErroredStrike { get; init; }
+
+    public bool OnSeekerCycleCompleted { get; init; }
+
+    public bool OnOrphanedFileMoved { get; init; }
+
+    public bool OnOrphanedFilePurged { get; init; }
 
     public DateTimeOffset CreatedAt { get; init; } = DateTimeOffset.UtcNow;
     
@@ -53,6 +67,10 @@ public sealed record NotificationConfig
 
     public GotifyConfig? GotifyConfiguration { get; init; }
 
+    public WebhookConfig? WebhookConfiguration { get; init; }
+
+    public EmailConfig? EmailConfiguration { get; init; }
+
     [NotMapped]
     public bool IsConfigured => Type switch
     {
@@ -63,6 +81,8 @@ public sealed record NotificationConfig
         NotificationProviderType.Telegram => TelegramConfiguration?.IsValid() == true,
         NotificationProviderType.Discord => DiscordConfiguration?.IsValid() == true,
         NotificationProviderType.Gotify => GotifyConfiguration?.IsValid() == true,
+        NotificationProviderType.Webhook => WebhookConfiguration?.IsValid() == true,
+        NotificationProviderType.Email => EmailConfiguration?.IsValid() == true,
         _ => throw new ArgumentOutOfRangeException(nameof(Type), $"Invalid notification provider type {Type}")
     };
     
@@ -73,7 +93,13 @@ public sealed record NotificationConfig
         OnSlowStrike ||
         OnQueueItemDeleted ||
         OnDownloadCleaned ||
+        OnDownloadStopped ||
         OnCategoryChanged ||
         OnSearchTriggered ||
-        OnSearchItemGrabbed;
+        OnSearchItemGrabbed ||
+        OnForceImported ||
+        OnErroredStrike ||
+        OnSeekerCycleCompleted ||
+        OnOrphanedFileMoved ||
+        OnOrphanedFilePurged;
 }

@@ -3,8 +3,10 @@ using Cleanuparr.Api.Features.Seeker.Contracts.Requests;
 using Cleanuparr.Shared.Helpers;
 using Cleanuparr.Api.Features.Seeker.Contracts.Responses;
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Infrastructure.Features.Seeker;
 using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence;
+using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.Seeker;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -38,12 +40,12 @@ public sealed class SeekerConfigController : ControllerBase
             .AsNoTracking()
             .FirstAsync();
 
-        // Get all Sonarr/Radarr instances with their seeker configs
-        var arrInstances = await _dataContext.ArrInstances
-            .AsNoTracking()
-            .Include(a => a.ArrConfig)
-            .Where(a => a.ArrConfig.Type == InstanceType.Sonarr || a.ArrConfig.Type == InstanceType.Radarr)
-            .ToListAsync();
+        List<ArrInstance> arrInstances = (await _dataContext.ArrInstances
+                .AsNoTracking()
+                .Include(a => a.ArrConfig)
+                .ToListAsync())
+            .Where(SeekerApps.IsSupported)
+            .ToList();
 
         var arrInstanceIds = arrInstances.Select(a => a.Id).ToHashSet();
         var seekerInstanceConfigs = await _dataContext.SeekerInstanceConfigs
@@ -59,15 +61,25 @@ public sealed class SeekerConfigController : ControllerBase
                 ArrInstanceId = instance.Id,
                 InstanceName = instance.Name,
                 InstanceType = instance.ArrConfig.Type,
+                InstanceVersion = instance.Version,
                 Enabled = seekerConfig?.Enabled ?? false,
                 SkipTags = seekerConfig?.SkipTags ?? [],
+                IncludeTags = seekerConfig?.IncludeTags ?? [],
                 LastProcessedAt = seekerConfig?.LastProcessedAt,
                 ArrInstanceEnabled = instance.Enabled,
                 ActiveDownloadLimit = seekerConfig?.ActiveDownloadLimit ?? 3,
+                IgnoreStruckDownloads = seekerConfig?.IgnoreStruckDownloads ?? false,
                 MinCycleTimeDays = seekerConfig?.MinCycleTimeDays ?? 7,
                 MonitoredOnly = seekerConfig?.MonitoredOnly ?? true,
                 UseCutoff = seekerConfig?.UseCutoff ?? false,
                 UseCustomFormatScore = seekerConfig?.UseCustomFormatScore ?? false,
+                ReadsCustomFormatScores = SeekerApps.ReadsCustomFormatScores(instance),
+                ChoosesMonitoredOnly = !SeekerApps.SearchesEventsOnly(instance),
+                RecentGrabWindowHours = seekerConfig?.RecentGrabWindowHours ?? 24,
+                SonarrSearchMode = seekerConfig?.SonarrSearchMode ?? SonarrSearchMode.Auto,
+                RadarrReleaseGate = seekerConfig?.RadarrReleaseGate ?? RadarrReleaseGate.ReleaseDate,
+                RestUnitsEnabled = seekerConfig?.RestUnitsEnabled ?? false,
+                RestMaxDays = seekerConfig?.RestMaxDays ?? 30,
             };
         }).ToList();
 
@@ -79,6 +91,9 @@ public sealed class SeekerConfigController : ControllerBase
             SelectionStrategy = config.SelectionStrategy,
             UseRoundRobin = config.UseRoundRobin,
             PostReleaseGraceHours = config.PostReleaseGraceHours,
+            QuietHoursEnabled = config.QuietHoursEnabled,
+            QuietHoursStart = config.QuietHoursStart,
+            QuietHoursEnd = config.QuietHoursEnd,
             Instances = instanceResponses,
         };
 
@@ -106,7 +121,7 @@ public sealed class SeekerConfigController : ControllerBase
 
             if (request.ProactiveSearchEnabled && !request.Instances.Any(i => i.Enabled))
             {
-                throw new Domain.Exceptions.ValidationException(
+                throw new Domain.Exceptions.CustomValidationException(
                     "At least one instance must be enabled when proactive search is enabled");
             }
 
@@ -114,10 +129,21 @@ public sealed class SeekerConfigController : ControllerBase
             var existingInstanceConfigs = await _dataContext.SeekerInstanceConfigs
                 .Include(e => e.ArrInstance)
                 .ToListAsync();
+            Dictionary<Guid, ArrInstance> arrInstancesById = await _dataContext.ArrInstances
+                .AsNoTracking()
+                .Include(a => a.ArrConfig)
+                .ToDictionaryAsync(a => a.Id);
             bool previousAnyUseCustomFormatScore = existingInstanceConfigs.Any(e => e.Enabled && e.ArrInstance.Enabled && e.UseCustomFormatScore);
 
             foreach (var instanceReq in request.Instances)
             {
+                arrInstancesById.TryGetValue(instanceReq.ArrInstanceId, out ArrInstance? arrInstance);
+                bool useCustomFormatScore = instanceReq.UseCustomFormatScore
+                    && arrInstance is not null
+                    && SeekerApps.ReadsCustomFormatScores(arrInstance);
+                bool monitoredOnly = instanceReq.MonitoredOnly
+                    || (arrInstance is not null && SeekerApps.SearchesEventsOnly(arrInstance));
+
                 var existing = existingInstanceConfigs
                     .FirstOrDefault(e => e.ArrInstanceId == instanceReq.ArrInstanceId);
 
@@ -125,25 +151,42 @@ public sealed class SeekerConfigController : ControllerBase
                 {
                     existing.Enabled = instanceReq.Enabled;
                     existing.SkipTags = instanceReq.SkipTags;
+                    existing.IncludeTags = instanceReq.IncludeTags;
                     existing.ActiveDownloadLimit = instanceReq.ActiveDownloadLimit;
+                    existing.IgnoreStruckDownloads = instanceReq.IgnoreStruckDownloads;
                     existing.MinCycleTimeDays = instanceReq.MinCycleTimeDays;
-                    existing.MonitoredOnly = instanceReq.MonitoredOnly;
+                    existing.MonitoredOnly = monitoredOnly;
                     existing.UseCutoff = instanceReq.UseCutoff;
-                    existing.UseCustomFormatScore = instanceReq.UseCustomFormatScore;
+                    existing.UseCustomFormatScore = useCustomFormatScore;
+                    existing.RecentGrabWindowHours = instanceReq.RecentGrabWindowHours;
+                    existing.SonarrSearchMode = instanceReq.SonarrSearchMode;
+                    existing.RadarrReleaseGate = instanceReq.RadarrReleaseGate;
+                    existing.RestUnitsEnabled = instanceReq.RestUnitsEnabled;
+                    existing.RestMaxDays = instanceReq.RestMaxDays;
+                    existing.Validate();
                 }
                 else
                 {
-                    _dataContext.SeekerInstanceConfigs.Add(new SeekerInstanceConfig
+                    SeekerInstanceConfig newInstanceConfig = new()
                     {
                         ArrInstanceId = instanceReq.ArrInstanceId,
                         Enabled = instanceReq.Enabled,
                         SkipTags = instanceReq.SkipTags,
+                        IncludeTags = instanceReq.IncludeTags,
                         ActiveDownloadLimit = instanceReq.ActiveDownloadLimit,
+                        IgnoreStruckDownloads = instanceReq.IgnoreStruckDownloads,
                         MinCycleTimeDays = instanceReq.MinCycleTimeDays,
-                        MonitoredOnly = instanceReq.MonitoredOnly,
+                        MonitoredOnly = monitoredOnly,
                         UseCutoff = instanceReq.UseCutoff,
-                        UseCustomFormatScore = instanceReq.UseCustomFormatScore,
-                    });
+                        UseCustomFormatScore = useCustomFormatScore,
+                        RecentGrabWindowHours = instanceReq.RecentGrabWindowHours,
+                        SonarrSearchMode = instanceReq.SonarrSearchMode,
+                        RadarrReleaseGate = instanceReq.RadarrReleaseGate,
+                        RestUnitsEnabled = instanceReq.RestUnitsEnabled,
+                        RestMaxDays = instanceReq.RestMaxDays,
+                    };
+                    newInstanceConfig.Validate();
+                    await _dataContext.SeekerInstanceConfigs.AddAsync(newInstanceConfig);
                 }
             }
 

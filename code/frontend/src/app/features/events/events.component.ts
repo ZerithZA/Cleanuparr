@@ -11,12 +11,21 @@ import {
 } from '@ui';
 import { EventsApi } from '@core/api/events.api';
 import { ToastService } from '@core/services/toast.service';
-import { PaginationService } from '@core/services/pagination.service';
+import { PaginationService, PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { StickyAwareDirective } from '@core/directives/sticky-aware.directive';
 import { AnimatedCounterComponent } from '@ui/animated-counter/animated-counter.component';
 import { AppEvent, EventFilter } from '@core/models/event.models';
 import { PaginatedResult } from '@core/models/pagination.model';
+import {
+  eventSeverity,
+  eventTypeSeverity,
+  formatEventType,
+} from '@shared/utils/event-display.util';
 import { EventsStatsCardComponent } from './events-stats-card/events-stats-card.component';
+import { freshRowKeys } from '@shared/utils/fresh-rows.util';
+import { copyToClipboard } from '@shared/utils/clipboard.util';
+
+const POLL_INTERVAL_MS = 10_000;
 
 @Component({
   selector: 'app-events',
@@ -43,7 +52,6 @@ import { EventsStatsCardComponent } from './events-stats-card/events-stats-card.
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class EventsComponent implements OnInit, OnDestroy {
-  private static readonly PAGE_SIZE_KEY = 'cleanuparr-page-size-events';
 
   private readonly eventsApi = inject(EventsApi);
   private readonly toast = inject(ToastService);
@@ -56,12 +64,22 @@ export class EventsComponent implements OnInit, OnDestroy {
   readonly selectedJobRunId = signal<string | null>(null);
 
   readonly currentPage = signal(1);
-  readonly pageSize = signal(this.pagination.getPageSize(EventsComponent.PAGE_SIZE_KEY, 50));
+  readonly pageSize = signal(
+    this.pagination.getPageSize(PAGE_SIZE_STORAGE_KEYS.events, PaginationService.DEFAULT_PAGE_SIZE),
+  );
   readonly selectedSeverity = signal<unknown>('');
   readonly selectedType = signal<unknown>('');
   readonly searchQuery = signal('');
   readonly fromDate = signal('');
   readonly toDate = signal('');
+  readonly timeRange = signal<unknown>('');
+  readonly timeRangeOptions: SelectOption[] = [
+    { label: 'Any time', value: '' },
+    { label: 'Last 24 hours', value: '24' },
+    { label: 'Last 7 days', value: '168' },
+    { label: 'Last 30 days', value: '720' },
+    { label: 'Custom range', value: 'custom' },
+  ];
 
   private readonly eventFilter = computed<EventFilter>(() => {
     const filter: EventFilter = {
@@ -97,8 +115,8 @@ export class EventsComponent implements OnInit, OnDestroy {
   });
 
   private readonly eventsResource = rxResource({
-    params: () => this.eventFilter(),
-    stream: ({ params }) => this.eventsApi.getEvents(params),
+    params: () => ({ filter: this.eventFilter(), range: this.timeRange() as string }),
+    stream: ({ params }) => this.eventsApi.getEvents(EventsComponent.resolveDates(params.filter, params.range)),
     defaultValue: { items: [], page: 1, pageSize: 50, totalCount: 0, totalPages: 0 } as PaginatedResult<AppEvent>,
   });
 
@@ -112,27 +130,32 @@ export class EventsComponent implements OnInit, OnDestroy {
     defaultValue: [] as string[],
   });
 
-  readonly events = computed(() => this.eventsResource.value().items);
-  readonly totalRecords = computed(() => this.eventsResource.value().totalCount);
+  readonly events = computed(() => this.eventsResource.hasValue() ? this.eventsResource.value().items : []);
+  readonly totalRecords = computed(() => this.eventsResource.hasValue() ? this.eventsResource.value().totalCount : 0);
+  readonly freshIds = freshRowKeys(
+    () => (this.currentPage() === 1 ? this.events() : []),
+    (event) => event.id,
+  );
   readonly severityOptions = computed<SelectOption[]>(() => [
     { label: 'All Severities', value: '' },
-    ...this.severitiesResource.value().map((s) => ({ label: s, value: s })),
+    ...(this.severitiesResource.hasValue() ? this.severitiesResource.value() : []).map((s) => ({ label: s, value: s })),
   ]);
   readonly typeOptions = computed<SelectOption[]>(() => [
     { label: 'All Types', value: '' },
-    ...this.eventTypesResource.value().map((t) => ({ label: this.formatEventType(t), value: t })),
+    ...(this.eventTypesResource.hasValue() ? this.eventTypesResource.value() : []).map((t) => ({ label: this.formatEventType(t), value: t })),
   ]);
 
   constructor() {
     effect(() => {
-      if (this.eventsResource.error()) {
-        this.toast.error('Failed to load events');
+      const err = this.eventsResource.error();
+      if (err) {
+        this.toast.error(`Failed to load events: ${err.message}`);
       }
     });
   }
 
   ngOnInit(): void {
-    this.pollTimer = setInterval(() => this.eventsResource.reload(), 10_000);
+    this.pollTimer = setInterval(() => this.eventsResource.reload(), POLL_INTERVAL_MS);
   }
 
   ngOnDestroy(): void {
@@ -145,12 +168,37 @@ export class EventsComponent implements OnInit, OnDestroy {
     this.currentPage.set(1);
   }
 
+  onTimeRangeChange(): void {
+    if (this.timeRange() !== 'custom') {
+      this.fromDate.set('');
+      this.toDate.set('');
+    }
+    this.onFilterChange();
+  }
+
+  /**
+   * Sends UTC instants so the server never reads browser-local times in its own zone.
+   * Presets resolve on every request, so polling keeps the window at its labelled length.
+   */
+  private static resolveDates(filter: EventFilter, range: string): EventFilter {
+    const resolved: EventFilter = { ...filter };
+    if (range && range !== 'custom') {
+      resolved.fromDate = new Date(Date.now() - Number(range) * 3_600_000).toISOString();
+    } else if (filter.fromDate) {
+      resolved.fromDate = new Date(filter.fromDate).toISOString();
+    }
+    if (filter.toDate) {
+      resolved.toDate = new Date(filter.toDate).toISOString();
+    }
+    return resolved;
+  }
+
   onPageChange(page: number): void {
     this.currentPage.set(page);
   }
 
   readonly onPageSizeChange = this.pagination.createPageSizeHandler(
-    EventsComponent.PAGE_SIZE_KEY,
+    PAGE_SIZE_STORAGE_KEYS.events,
     this.pageSize,
     this.currentPage,
   );
@@ -166,8 +214,10 @@ export class EventsComponent implements OnInit, OnDestroy {
 
   copyEvent(event: AppEvent): void {
     const text = `[${event.timestamp}] [${event.severity}] ${event.eventType}: ${event.message}`;
-    navigator.clipboard.writeText(text);
-    this.toast.success('Event copied');
+    copyToClipboard(text).then(
+      () => this.toast.success('Event copied'),
+      () => this.toast.error('Failed to copy event'),
+    );
   }
 
   refresh(): void {
@@ -182,10 +232,6 @@ export class EventsComponent implements OnInit, OnDestroy {
   clearJobRunFilter(): void {
     this.selectedJobRunId.set(null);
     this.currentPage.set(1);
-  }
-
-  viewLogsForJobRun(runId: string): void {
-    this.router.navigate(['/logs'], { queryParams: { jobRunId: runId } });
   }
 
   exportEvents(format: 'json' | 'csv' | 'text'): void {
@@ -231,27 +277,11 @@ export class EventsComponent implements OnInit, OnDestroy {
   }
 
   // Helpers
-  eventTypeSeverity(eventType: string): 'error' | 'warning' | 'info' | 'success' | 'default' {
-    const t = eventType.toLowerCase();
-    if (t === 'strikereset') return 'success';
-    if (t === 'failedimportstrike' || t === 'queueitemdeleted') return 'error';
-    if (t === 'stalledstrike' || t === 'downloadmarkedfordeletion') return 'warning';
-    if (t === 'downloadcleaned') return 'success';
-    if (t.includes('strike') || t === 'categorychanged') return 'info';
-    return 'default';
-  }
+  readonly eventTypeSeverity = eventTypeSeverity;
 
-  eventSeverity(severity: string): 'error' | 'warning' | 'info' | 'default' {
-    const s = severity.toLowerCase();
-    if (s === 'error') return 'error';
-    if (s === 'warning' || s === 'important') return 'warning';
-    if (s === 'information' || s === 'info') return 'info';
-    return 'default';
-  }
+  readonly eventSeverity = eventSeverity;
 
-  formatEventType(eventType: string): string {
-    return eventType.replace(/([A-Z])/g, ' $1').trim();
-  }
+  readonly formatEventType = formatEventType;
 
   private readonly detailsCache = new WeakMap<AppEvent, { label: string; value: string }[]>();
 
@@ -291,6 +321,8 @@ export class EventsComponent implements OnInit, OnDestroy {
     add('Search type', event.searchType);
     add('Search reason', event.searchReason);
     add('Grabbed items', event.grabbedItems);
+    add('Source', event.orphanedSourcePath);
+    add('Destination', event.orphanedDestinationPath);
     this.detailsCache.set(event, details);
     return details;
   }

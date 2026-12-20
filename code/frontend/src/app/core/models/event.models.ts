@@ -30,6 +30,8 @@ export interface AppEvent {
   searchType?: string;
   searchReason?: string;
   grabbedItems?: string[];
+  orphanedSourcePath?: string | null;
+  orphanedDestinationPath?: string | null;
 }
 
 export interface ManualEvent {
@@ -49,21 +51,6 @@ export interface ManualEvent {
   itemTitle?: string;
   itemHash?: string;
   strikeCount?: number;
-}
-
-export interface EventStats {
-  totalEvents: number;
-  eventsBySeverity: { severity: string; count: number }[];
-  eventsByType: { eventType: string; count: number }[];
-  recentEventsCount: number;
-}
-
-export interface ManualEventStats {
-  totalEvents: number;
-  unresolvedEvents: number;
-  resolvedEvents: number;
-  eventsBySeverity: { severity: string; count: number }[];
-  unresolvedBySeverity: { severity: string; count: number }[];
 }
 
 export interface EventTypeTimelineBucket {

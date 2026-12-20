@@ -55,6 +55,28 @@ const CASES: ProviderCase[] = [
     type: 'gotify',
     payload: { name: 'gotify-e2e', serverUrl: TEST_CONFIG.mocks.notifyUrl, applicationToken: 'gotify-app-token' },
   },
+  {
+    type: 'webhook',
+    payload: {
+      name: 'webhook-e2e',
+      url: `${TEST_CONFIG.mocks.notifyUrl}/hook`,
+      method: 'Post',
+      headers: ['X-Api-Key: webhook-secret'],
+    },
+  },
+  {
+    type: 'email',
+    payload: {
+      name: 'email-e2e',
+      host: 'localhost',
+      port: TEST_CONFIG.mocks.mailpitSmtpPort,
+      encryption: 'Never',
+      username: 'mailer',
+      password: 'email-secret',
+      from: 'Cleanuparr <cleanuparr@example.com>',
+      to: ['alice@example.com'],
+    },
+  },
 ];
 
 test.describe('Notifications — CRUD', () => {
@@ -81,6 +103,51 @@ test.describe('Notifications — CRUD', () => {
       expect(del.status).toBe(204);
     });
   }
+
+  test('email: password comes back masked', async ({ api }) => {
+    const email = CASES.find((c) => c.type === 'email')!;
+    const create = await api.notifications.create('email', { ...email.payload, name: 'email-masked-e2e' });
+    expect(create.status).toBeLessThan(300);
+    const created = await create.json();
+
+    const list = await (await api.notifications.list()).json();
+    expect(JSON.stringify(list)).toContain('email-masked-e2e');
+    expect(JSON.stringify(list)).not.toContain('email-secret');
+
+    await api.notifications.delete(created.id);
+  });
+
+  test('include images defaults on and round-trips', async ({ api }) => {
+    const webhook = CASES.find((c) => c.type === 'webhook')!;
+    const includeImagesOf = async (id: string): Promise<boolean> => {
+      const list = await (await api.notifications.list()).json();
+      return list.providers.find((p: { id: string }) => p.id === id).includeImages;
+    };
+
+    const defaulted = await (await api.notifications.create('webhook', { ...webhook.payload, name: 'webhook-default-images-e2e' })).json();
+    expect(await includeImagesOf(defaulted.id)).toBe(true);
+
+    const create = await api.notifications.create('webhook', {
+      ...webhook.payload,
+      name: 'webhook-no-images-e2e',
+      includeImages: false,
+    });
+    expect(create.status).toBeLessThan(300);
+    const created = await create.json();
+    expect(created.includeImages).toBe(false);
+    expect(await includeImagesOf(created.id)).toBe(false);
+
+    const update = await api.notifications.update('webhook', created.id, {
+      ...webhook.payload,
+      name: 'webhook-no-images-e2e',
+      includeImages: true,
+    });
+    expect(update.ok).toBe(true);
+    expect(await includeImagesOf(created.id)).toBe(true);
+
+    await api.notifications.delete(defaulted.id);
+    await api.notifications.delete(created.id);
+  });
 
   test('GET providers requires auth', async ({ anonymousApi }) => {
     const res = await anonymousApi.notifications.list();

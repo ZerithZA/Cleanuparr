@@ -51,18 +51,10 @@ public sealed class UTorrentClient
     /// <summary>
     /// Tests the authentication and basic API connectivity
     /// </summary>
-    /// <returns>True if authentication and basic API call works</returns>
-    public async Task<bool> TestConnectionAsync()
+    /// <exception cref="UTorrentException">Authentication failed or the response could not be read.</exception>
+    public async Task TestConnectionAsync()
     {
-        try
-        {
-            var torrents = await GetTorrentsAsync();
-            return true; // If we can get torrents, authentication is working
-        }
-        catch
-        {
-            return false;
-        }
+        await GetTorrentsAsync();
     }
 
     /// <summary>
@@ -131,7 +123,7 @@ public sealed class UTorrentClient
     /// </summary>
     /// <param name="hash">Torrent hash</param>
     /// <returns>UTorrentProperties object or null if not found</returns>
-    public async Task<UTorrentProperties> GetTorrentPropertiesAsync(string hash)
+    public async Task<UTorrentProperties?> GetTorrentPropertiesAsync(string hash)
     {
         try
         {
@@ -227,6 +219,44 @@ public sealed class UTorrentClient
         {
             _logger.LogError(ex, "Failed to remove torrents from µTorrent client '{ClientName}'", _config.Name);
             throw new UTorrentException($"Failed to remove torrents: {ex.Message}", ex);
+        }
+    }
+
+    /// <summary>
+    /// Stops torrents in µTorrent
+    /// </summary>
+    /// <param name="hashes">List of torrent hashes to stop</param>
+    public async Task StopTorrentsAsync(List<string> hashes)
+    {
+        try
+        {
+            foreach (string hash in hashes)
+            {
+                UTorrentRequest request = UTorrentRequestFactory.CreateStopTorrentRequest(hash);
+                await SendAuthenticatedRequestAsync(request);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to stop torrents in µTorrent client '{ClientName}'", _config.Name);
+            throw new UTorrentException($"Failed to stop torrents: {ex.Message}", ex);
+        }
+    }
+
+    public async Task StartTorrentsAsync(List<string> hashes)
+    {
+        try
+        {
+            foreach (string hash in hashes)
+            {
+                UTorrentRequest request = UTorrentRequestFactory.CreateStartTorrentRequest(hash);
+                await SendAuthenticatedRequestAsync(request);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to start torrents in µTorrent client '{ClientName}'", _config.Name);
+            throw new UTorrentException($"Failed to start torrents: {ex.Message}", ex);
         }
     }
 

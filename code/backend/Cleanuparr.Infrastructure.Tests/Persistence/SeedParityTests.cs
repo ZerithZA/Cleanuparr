@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.BlacklistSync;
@@ -11,6 +12,7 @@ using Cleanuparr.Persistence.Models.Configuration.MalwareBlocker;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
 using Cleanuparr.Persistence.Models.Configuration.Seeker;
 using Cleanuparr.Persistence.Providers;
+using DotNet.Testcontainers.Builders;
 using Microsoft.EntityFrameworkCore;
 using Testcontainers.PostgreSql;
 using Xunit;
@@ -38,16 +40,16 @@ public class SeedParityTests
 
             await postgresContainer.StartAsync();
         }
-        catch (Exception exception)
+        catch (DockerUnavailableException exception)
         {
             throw new SkipException($"Docker is unavailable, skipping seed parity test: {exception.Message}");
         }
 
-        string sqlitePath = Path.Combine(Path.GetTempPath(), $"cleanuparr-seed-parity-{Guid.NewGuid():N}.db");
+        using SqliteTestDatabase sqlite = SqliteTestDatabase.Create("seed-parity");
 
         try
         {
-            SeedSnapshot sqliteSnapshot = await LoadSqliteSeedAsync(sqlitePath);
+            SeedSnapshot sqliteSnapshot = await LoadSqliteSeedAsync(sqlite);
             SeedSnapshot postgresSnapshot = await LoadPostgresSeedAsync(postgresContainer);
 
             AssertSingletonMatches("general_configs", sqliteSnapshot.GeneralConfig, postgresSnapshot.GeneralConfig);
@@ -62,23 +64,12 @@ public class SeedParityTests
         finally
         {
             await postgresContainer.DisposeAsync();
-
-            if (File.Exists(sqlitePath))
-            {
-                File.Delete(sqlitePath);
-            }
         }
     }
 
-    private static async Task<SeedSnapshot> LoadSqliteSeedAsync(string sqlitePath)
+    private static async Task<SeedSnapshot> LoadSqliteSeedAsync(SqliteTestDatabase sqlite)
     {
-        DbContextOptionsBuilder<DataContext> optionsBuilder = new();
-        optionsBuilder
-            .UseSqlite($"Data Source={sqlitePath}", options => options.MigrationsAssembly("Cleanuparr.Persistence.Sqlite"))
-            .UseLowerCaseNamingConvention()
-            .UseSnakeCaseNamingConvention();
-
-        await using DataContext context = new(optionsBuilder.Options, new SqliteDatabaseProvider());
+        await using DataContext context = sqlite.CreateContext<DataContext>();
         await context.Database.MigrateAsync();
 
         return await LoadSnapshotAsync(context);
@@ -154,7 +145,6 @@ public class SeedParityTests
             foreach (JsonPropertyInfo property in typeInfo.Properties.ToList())
             {
                 if (string.Equals(property.Name, "Id", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(property.Name, "EncryptionKey", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(property.Name, "Instances", StringComparison.OrdinalIgnoreCase))
                 {
                     typeInfo.Properties.Remove(property);

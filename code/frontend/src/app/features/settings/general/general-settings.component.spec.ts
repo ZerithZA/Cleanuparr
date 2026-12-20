@@ -3,6 +3,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { GeneralConfigApi } from '@core/api/general-config.api';
 import { ConfirmService } from '@core/services/confirm.service';
+import { SystemStatusService } from '@core/services/system-status.service';
 import { ToastService } from '@core/services/toast.service';
 import { GeneralConfig } from '@shared/models/general-config.model';
 import { CertificateValidationType, LogEventLevel } from '@shared/models/enums';
@@ -71,11 +72,19 @@ describe('GeneralSettingsComponent', () => {
     TestBed.inject(ConfirmService).state.set(null);
   });
 
-  function setup(config: GeneralConfig = CONFIG): Setup {
-    const api = createApi(config);
+  const systemStatus = { refresh: vi.fn() };
+
+  function setup(config: GeneralConfig = CONFIG, api?: ReturnType<typeof createApi>): Setup {
+    if (!api) {
+      api = createApi(config);
+    }
 
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), { provide: GeneralConfigApi, useValue: api }],
+      providers: [
+        provideHttpClient(),
+        { provide: GeneralConfigApi, useValue: api },
+        { provide: SystemStatusService, useValue: systemStatus },
+      ],
     });
 
     const fixture = TestBed.createComponent(GeneralSettingsComponent);
@@ -157,6 +166,7 @@ describe('GeneralSettingsComponent', () => {
     component.save();
     fixture.detectChanges();
 
+    expect(systemStatus.refresh).toHaveBeenCalled();
     expect(api.update).toHaveBeenCalledWith({
       displaySupportBanner: false,
       dryRun: true,
@@ -327,16 +337,79 @@ describe('GeneralSettingsComponent', () => {
   it('reports a failed save without clearing the pending changes', () => {
     const { fixture, component, api, toast } = setup();
 
-    api.update.mockReturnValue(throwError(() => new Error('boom')));
+    api.update.mockReturnValue(throwError(() => ({ message: 'Invalid configuration' })));
     component.genForm.dryRun().value.set(false);
     fixture.detectChanges();
 
     component.save();
     fixture.detectChanges();
 
-    expect(toast.toasts().at(-1)?.message).toBe('Failed to save general settings');
+    expect(toast.toasts().at(-1)?.message).toBe('Invalid configuration');
     expect(component.saving()).toBe(false);
     expect(component.saved()).toBe(false);
     expect(component.dirty()).toBe(true);
+  });
+
+  it('shows the load error and recovers on retry', () => {
+    const api = {
+      get: vi.fn()
+        .mockReturnValueOnce(throwError(() => new Error('offline')))
+        .mockReturnValue(of(CONFIG)),
+      update: vi.fn(() => of(undefined)),
+      purgeStrikes: vi.fn(() => of({ deletedStrikes: 12, deletedItems: 3 })),
+    };
+    const { fixture, component, toast } = setup(CONFIG, api);
+
+    expect(component.loadError()).toBe(true);
+    expect(toast.toasts().at(-1)?.message).toBe('Failed to load general settings: offline');
+    expect(fixture.nativeElement.textContent).toContain('Could not connect');
+
+    component.retry();
+    fixture.detectChanges();
+
+    expect(component.loadError()).toBe(false);
+    expect(component.genForm.dryRun().value()).toBe(true);
+    expect(api.get).toHaveBeenCalledTimes(2);
+  });
+
+  it('explains what dry run does and flags live removal once it is off', () => {
+    const { fixture, component } = setup();
+    const note = (): HTMLElement => fixture.nativeElement.querySelector('.safety-state');
+
+    expect(note().textContent).toContain('Dry run is on');
+    expect(note().classList).not.toContain('safety-state--live');
+
+    component.genForm.dryRun().value.set(false);
+    fixture.detectChanges();
+
+    expect(note().textContent).toContain('removes downloads for real');
+    expect(note().classList).toContain('safety-state--live');
+  });
+
+  it('marks an unsaved dry run change as pending', () => {
+    const { fixture, component } = setup();
+    const note = (): HTMLElement => fixture.nativeElement.querySelector('.safety-state');
+
+    expect(note().textContent).not.toContain('Takes effect when you save');
+
+    component.genForm.dryRun().value.set(false);
+    fixture.detectChanges();
+
+    expect(note().textContent).toContain('Takes effect when you save');
+  });
+
+  it('uses the loaded dry run value as the pending baseline', () => {
+    const { fixture, component } = setup(SPARSE_CONFIG);
+    const note = (): HTMLElement => fixture.nativeElement.querySelector('.safety-state');
+
+    component.genForm.dryRun().value.set(true);
+    fixture.detectChanges();
+
+    expect(note().textContent).toContain('Takes effect when you save');
+
+    component.save();
+    fixture.detectChanges();
+
+    expect(note().textContent).not.toContain('Takes effect when you save');
   });
 });

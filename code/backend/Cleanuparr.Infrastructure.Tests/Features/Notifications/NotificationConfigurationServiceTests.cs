@@ -1,5 +1,6 @@
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Notifications;
+using Cleanuparr.Infrastructure.Features.Notifications.Models;
 using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Notification;
@@ -174,9 +175,15 @@ public class NotificationConfigurationServiceTests : IDisposable
     [InlineData(NotificationEventType.SlowTimeStrike)]
     [InlineData(NotificationEventType.QueueItemDeleted)]
     [InlineData(NotificationEventType.DownloadCleaned)]
+    [InlineData(NotificationEventType.DownloadStopped)]
     [InlineData(NotificationEventType.CategoryChanged)]
     [InlineData(NotificationEventType.SearchTriggered)]
     [InlineData(NotificationEventType.SearchItemGrabbed)]
+    [InlineData(NotificationEventType.ForceImported)]
+    [InlineData(NotificationEventType.ErroredStrike)]
+    [InlineData(NotificationEventType.SeekerCycleCompleted)]
+    [InlineData(NotificationEventType.OrphanedFileMoved)]
+    [InlineData(NotificationEventType.OrphanedFilePurged)]
     public async Task GetProvidersForEventAsync_ReturnsProviderForCorrectEvents(NotificationEventType eventType)
     {
         // Arrange
@@ -185,9 +192,15 @@ public class NotificationConfigurationServiceTests : IDisposable
         bool onSlow = eventType is NotificationEventType.SlowSpeedStrike or NotificationEventType.SlowTimeStrike;
         bool onDeleted = eventType == NotificationEventType.QueueItemDeleted;
         bool onCleaned = eventType == NotificationEventType.DownloadCleaned;
+        bool onStopped = eventType == NotificationEventType.DownloadStopped;
         bool onCategory = eventType == NotificationEventType.CategoryChanged;
         bool onSearchTriggered = eventType == NotificationEventType.SearchTriggered;
         bool onSearchItemGrabbed = eventType == NotificationEventType.SearchItemGrabbed;
+        bool onForceImported = eventType == NotificationEventType.ForceImported;
+        bool onErroredStrike = eventType == NotificationEventType.ErroredStrike;
+        bool onSeekerCycleCompleted = eventType == NotificationEventType.SeekerCycleCompleted;
+        bool onOrphanedFileMoved = eventType == NotificationEventType.OrphanedFileMoved;
+        bool onOrphanedFilePurged = eventType == NotificationEventType.OrphanedFilePurged;
 
         var config = new NotificationConfig
         {
@@ -200,9 +213,15 @@ public class NotificationConfigurationServiceTests : IDisposable
             OnSlowStrike = onSlow,
             OnQueueItemDeleted = onDeleted,
             OnDownloadCleaned = onCleaned,
+            OnDownloadStopped = onStopped,
             OnCategoryChanged = onCategory,
             OnSearchTriggered = onSearchTriggered,
             OnSearchItemGrabbed = onSearchItemGrabbed,
+            OnForceImported = onForceImported,
+            OnErroredStrike = onErroredStrike,
+            OnSeekerCycleCompleted = onSeekerCycleCompleted,
+            OnOrphanedFileMoved = onOrphanedFileMoved,
+            OnOrphanedFilePurged = onOrphanedFilePurged,
             NotifiarrConfiguration = new NotifiarrConfig
             {
                 Id = Guid.NewGuid(),
@@ -224,6 +243,23 @@ public class NotificationConfigurationServiceTests : IDisposable
     #endregion
 
     #region GetProviderByIdAsync Tests
+
+    [Fact]
+    public async Task GetProviderByIdAsync_IncludeImagesDisabled_MapsToDto()
+    {
+        // Arrange
+        NotificationConfig config = CreateNotifiarrConfig("Test", isEnabled: true) with { IncludeImages = false };
+        _context.Set<NotificationConfig>().Add(config);
+        await _context.SaveChangesAsync();
+        await _service.InvalidateCacheAsync();
+
+        // Act
+        NotificationProviderDto? result = await _service.GetProviderByIdAsync(config.Id);
+
+        // Assert
+        result.ShouldNotBeNull();
+        result.IncludeImages.ShouldBeFalse();
+    }
 
     [Fact]
     public async Task GetProviderByIdAsync_ProviderExists_ReturnsProvider()
@@ -308,7 +344,7 @@ public class NotificationConfigurationServiceTests : IDisposable
         await _service.InvalidateCacheAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Debug, "cache invalidated");
+        _logger.HasLogContaining(LogLevel.Debug, "cache invalidated").ShouldBeTrue();
     }
 
     #endregion
@@ -349,7 +385,7 @@ public class NotificationConfigurationServiceTests : IDisposable
 
         // Assert
         result.ShouldBeEmpty();
-        logger.ReceivedLogContaining(LogLevel.Error, "Failed to load notification providers");
+        logger.HasLogContaining(LogLevel.Error, "Failed to load notification providers").ShouldBeTrue();
     }
 
     #endregion
@@ -413,6 +449,8 @@ public class NotificationConfigurationServiceTests : IDisposable
             NotificationProviderType.Telegram => CreateTelegramConfig(name, isEnabled),
             NotificationProviderType.Discord => CreateDiscordConfig(name, isEnabled),
             NotificationProviderType.Gotify => CreateGotifyConfig(name, isEnabled),
+            NotificationProviderType.Webhook => CreateWebhookConfig(name, isEnabled),
+            NotificationProviderType.Email => CreateEmailConfig(name, isEnabled),
             _ => throw new ArgumentOutOfRangeException(nameof(providerType))
         };
     }
@@ -589,11 +627,57 @@ public class NotificationConfigurationServiceTests : IDisposable
         };
     }
 
+    private static NotificationConfig CreateWebhookConfig(string name, bool isEnabled)
+    {
+        return new NotificationConfig
+        {
+            Id = Guid.NewGuid(),
+            Name = name,
+            Type = NotificationProviderType.Webhook,
+            IsEnabled = isEnabled,
+            OnStalledStrike = true,
+            OnFailedImportStrike = true,
+            OnSlowStrike = true,
+            OnQueueItemDeleted = true,
+            OnDownloadCleaned = true,
+            OnCategoryChanged = true,
+            WebhookConfiguration = new WebhookConfig
+            {
+                Id = Guid.NewGuid(),
+                Url = "http://localhost:8123/api/webhook/test",
+            }
+        };
+    }
+
+    private static NotificationConfig CreateEmailConfig(string name, bool isEnabled)
+    {
+        return new NotificationConfig
+        {
+            Id = Guid.NewGuid(),
+            Name = name,
+            Type = NotificationProviderType.Email,
+            IsEnabled = isEnabled,
+            OnStalledStrike = true,
+            OnFailedImportStrike = true,
+            OnSlowStrike = true,
+            OnQueueItemDeleted = true,
+            OnDownloadCleaned = true,
+            OnCategoryChanged = true,
+            EmailConfiguration = new EmailConfig
+            {
+                Id = Guid.NewGuid(),
+                Host = "smtp.example.com",
+                From = "cleanuparr@example.com",
+                To = ["admin@example.com"],
+            }
+        };
+    }
+
     #endregion
 
     public static IEnumerable<object[]> NotificationProviderTypes =>
     [
-        ..Enum.GetValues<NotificationProviderType>()
+        ..EnumSentinel.SelectableValues<NotificationProviderType>()
             .Cast<Object>()
             .Select(x => new[] { x })
             .ToList()

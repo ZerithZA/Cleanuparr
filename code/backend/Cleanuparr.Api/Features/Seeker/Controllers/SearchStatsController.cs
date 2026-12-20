@@ -1,3 +1,4 @@
+using Cleanuparr.Api.Common;
 using Cleanuparr.Api.Features.Seeker.Contracts.Responses;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Persistence;
@@ -17,11 +18,13 @@ public sealed class SearchStatsController : ControllerBase
 {
     private readonly DataContext _dataContext;
     private readonly EventsContext _eventsContext;
+    private readonly TimeProvider _timeProvider;
 
-    public SearchStatsController(DataContext dataContext, EventsContext eventsContext)
+    public SearchStatsController(DataContext dataContext, EventsContext eventsContext, TimeProvider timeProvider)
     {
         _dataContext = dataContext;
         _eventsContext = eventsContext;
+        _timeProvider = timeProvider;
     }
 
     /// <summary>
@@ -30,8 +33,9 @@ public sealed class SearchStatsController : ControllerBase
     [HttpGet("summary")]
     public async Task<IActionResult> GetSummary()
     {
-        DateTimeOffset sevenDaysAgo = DateTimeOffset.UtcNow.AddDays(-7);
-        DateTimeOffset thirtyDaysAgo = DateTimeOffset.UtcNow.AddDays(-30);
+        DateTimeOffset now = _timeProvider.GetUtcNow();
+        DateTimeOffset sevenDaysAgo = now.AddDays(-7);
+        DateTimeOffset thirtyDaysAgo = now.AddDays(-30);
 
         // Event counts from EventsContext
         var searchEvents = _eventsContext.Events
@@ -71,37 +75,44 @@ public sealed class SearchStatsController : ControllerBase
             })
             .ToListAsync();
 
-        // Count items searched in current cycle per instance
-        List<Guid> currentCycleIds = instanceConfigs.Select(ic => ic.CurrentCycleId).ToList();
-        var cycleItemsByInstance = await _eventsContext.SeekerHistory
+        // Dry run searches in its own cycles, so show those while it is on.
+        bool isDryRun = (await _dataContext.GeneralConfigs.AsNoTracking().FirstAsync()).DryRun;
+        List<Guid> instanceIds = instanceConfigs.Select(ic => ic.ArrInstanceId).ToList();
+        List<SeekerCycle> cycles = await _eventsContext.SeekerCycles
             .AsNoTracking()
-            .Where(h => currentCycleIds.Contains(h.CycleId))
-            .GroupBy(h => h.ArrInstanceId)
-            .Select(g => new
-            {
-                InstanceId = g.Key,
-                CycleItemsSearched = g.Select(h => h.ExternalItemId).Distinct().Count(),
-                CycleStartedAt = (DateTimeOffset?)g.Min(h => h.LastSearchedAt),
-            })
+            .Where(c => instanceIds.Contains(c.ArrInstanceId) && c.IsDryRun == isDryRun)
             .ToListAsync();
 
         var perInstanceStats = instanceConfigs.Select(ic =>
         {
             var history = historyByInstance.FirstOrDefault(h => h.InstanceId == ic.ArrInstanceId);
-            var cycleProgress = cycleItemsByInstance.FirstOrDefault(c => c.InstanceId == ic.ArrInstanceId);
+            List<SeekerCycle> instanceCycles = cycles
+                .Where(c => c.ArrInstanceId == ic.ArrInstanceId)
+                .OrderByDescending(c => c.StartedAt)
+                .ToList();
+            SeekerCycle? current = isDryRun
+                ? instanceCycles.FirstOrDefault()
+                : instanceCycles.FirstOrDefault(c => c.Id == ic.CurrentCycleId);
+            SeekerCycle? last = instanceCycles.FirstOrDefault(c => c.CompletedAt != null && c.Id != current?.Id);
             return new InstanceSearchStat
             {
                 InstanceId = ic.ArrInstanceId,
                 InstanceName = ic.ArrInstance.Name,
                 InstanceType = ic.ArrInstance.ArrConfig.Type.ToString(),
+                InstanceVersion = ic.ArrInstance.Version,
                 ItemsTracked = history?.ItemsTracked ?? 0,
                 TotalSearchCount = history?.TotalSearchCount ?? 0,
                 LastSearchedAt = history?.LastSearchedAt,
                 LastProcessedAt = ic.LastProcessedAt,
-                CurrentCycleId = ic.CurrentCycleId,
-                CycleItemsSearched = cycleProgress?.CycleItemsSearched ?? 0,
-                CycleItemsTotal = ic.TotalEligibleItems,
-                CycleStartedAt = cycleProgress?.CycleStartedAt,
+                CurrentCycleId = isDryRun ? current?.Id : current?.Id ?? ic.CurrentCycleId,
+                CycleItemsSearched = current?.SearchedUnits ?? 0,
+                CycleItemsTotal = current?.EligibleNow ?? 0,
+                CycleItemsRemaining = current?.RemainingUnits ?? 0,
+                CycleStartedAt = current?.StartedAt,
+                CycleCompletedAt = current?.CompletedAt,
+                LastCycleStartedAt = last?.StartedAt,
+                LastCycleCompletedAt = last?.CompletedAt,
+                Funnel = InstanceFunnelStat.From(current),
             };
         }).ToList();
 
@@ -132,6 +143,7 @@ public sealed class SearchStatsController : ControllerBase
     /// <param name="searchStatus">When supplied, keeps only events whose <see cref="SearchCommandStatus"/> appears in this list.</param>
     /// <param name="searchType">When supplied, keeps only events matching this <see cref="SeekerSearchType"/>.</param>
     /// <param name="searchReason">When supplied, keeps only events matching this <see cref="SeekerSearchReason"/>.</param>
+    /// <param name="contentKind">When supplied, keeps only events matching this <see cref="SeekerContentKind"/>.</param>
     /// <param name="grabbed">When <c>true</c>, keeps only events that recorded at least one grabbed item; when <c>false</c>, keeps only events with none.</param>
     [HttpGet("events")]
     public async Task<IActionResult> GetEvents(
@@ -145,6 +157,7 @@ public sealed class SearchStatsController : ControllerBase
         [FromQuery] SearchCommandStatus[]? searchStatus = null,
         [FromQuery] SeekerSearchType? searchType = null,
         [FromQuery] SeekerSearchReason? searchReason = null,
+        [FromQuery] SeekerContentKind? contentKind = null,
         [FromQuery] bool? grabbed = null)
     {
         if (page < 1)
@@ -152,15 +165,7 @@ public sealed class SearchStatsController : ControllerBase
             page = 1;
         }
 
-        if (pageSize < 1)
-        {
-            pageSize = 50;
-        }
-
-        if (pageSize > 500)
-        {
-            pageSize = 500;
-        }
+        pageSize = Pagination.NormalizePageSize(pageSize);
 
         var query = _eventsContext.Events
             .AsNoTracking()
@@ -203,6 +208,12 @@ public sealed class SearchStatsController : ControllerBase
         {
             SeekerSearchReason reasonValue = searchReason.Value;
             query = query.Where(e => e.SearchReason == reasonValue);
+        }
+
+        if (contentKind.HasValue)
+        {
+            SeekerContentKind kindValue = contentKind.Value;
+            query = query.Where(e => e.ContentKind == kindValue);
         }
 
         // Filter by grabbed-result presence
@@ -275,6 +286,7 @@ public sealed class SearchStatsController : ControllerBase
             ItemTitle = e.ItemTitle ?? "Unknown",
             SearchType = e.SearchType ?? SeekerSearchType.Proactive,
             SearchReason = e.SearchReason,
+            ContentKind = e.ContentKind,
             SearchStatus = e.SearchStatus,
             CompletedAt = e.CompletedAt,
             GrabbedItems = e.GrabbedItems,

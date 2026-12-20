@@ -19,10 +19,12 @@
 <div class="settings-form">
   <app-card>
     <div class="list-header">
-      <h3 class="list-header__title">Providers</h3>
-      <app-button variant="primary" size="sm" (clicked)="openAddModal()">
-        Add Provider
-      </app-button>
+      <h2 class="list-header__title">Providers</h2>
+      @if (providers().length) {
+        <app-button variant="primary" size="sm" (clicked)="openAddModal()">
+          Add Provider
+        </app-button>
+      }
     </div>
 
     @for (provider of providers(); track provider.id) {
@@ -56,6 +58,9 @@
           @if (provider.events.onDownloadCleaned) {
             <span class="event-tag">Download Cleaned</span>
           }
+          @if (provider.events.onDownloadStopped) {
+            <span class="event-tag">Download Stopped</span>
+          }
           @if (provider.events.onCategoryChanged) {
             <span class="event-tag">Category Changed</span>
           }
@@ -65,13 +70,26 @@
           @if (provider.events.onSearchItemGrabbed) {
             <span class="event-tag">Search Item Grabbed</span>
           }
+          @if (provider.events.onSeekerCycleCompleted) {
+            <span class="event-tag">Seeker Cycle Completed</span>
+          }
+          @if (provider.events.onOrphanedFileMoved) {
+            <span class="event-tag">Orphaned File Moved</span>
+          }
+          @if (provider.events.onOrphanedFilePurged) {
+            <span class="event-tag">Orphaned File Purged</span>
+          }
         </div>
       </div>
     } @empty {
       <app-empty-state
         heading="No notification providers"
         description="Add a notification provider to get alerts."
-      />
+      >
+        <app-button variant="primary" size="sm" (clicked)="openAddModal()">
+          Add Provider
+        </app-button>
+      </app-empty-state>
     }
   </app-card>
 </div>
@@ -83,6 +101,9 @@
   <div class="provider-grid">
     @for (provider of availableProviders; track provider.type) {
       <button class="provider-card" (click)="onProviderTypeSelected(provider.type)">
+        @if (newFeatureIds[provider.type]; as featureId) {
+          <app-new-badge [featureId]="featureId" />
+        }
         <span class="provider-card__icon-wrapper">
           <img [src]="themeService.themedIconSrc(provider.iconLightUrl)" alt="" aria-hidden="true" class="provider-card__icon provider-card__icon--light" />
           <img [src]="provider.iconUrl" alt="" aria-hidden="true" class="provider-card__icon provider-card__icon--normal" />

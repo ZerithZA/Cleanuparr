@@ -2,6 +2,7 @@ using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
+using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Infrastructure.Services.Interfaces;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
@@ -16,17 +17,20 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
     private readonly IStriker _striker;
     private readonly EventsContext _context;
     private readonly ILogger<QueueRuleEvaluator> _logger;
+    private readonly IDryRunInterceptor _dryRunInterceptor;
 
     public QueueRuleEvaluator(
         IQueueRuleManager queueRuleManager,
         IStriker striker,
         EventsContext context,
-        ILogger<QueueRuleEvaluator> logger)
+        ILogger<QueueRuleEvaluator> logger,
+        IDryRunInterceptor dryRunInterceptor)
     {
         _queueRuleManager = queueRuleManager;
         _striker = striker;
         _context = context;
         _logger = logger;
+        _dryRunInterceptor = dryRunInterceptor;
     }
 
     public async Task<(bool ShouldRemove, DeleteReason Reason, bool DeleteFromClient, bool ChangeCategory)> EvaluateStallRulesAsync(ITorrentItemWrapper torrent)
@@ -52,7 +56,7 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
 
         long currentDownloaded = Math.Max(0, torrent.DownloadedBytes);
         bool shouldRemove = await _striker.StrikeAndCheckLimit(
-            torrent.Hash,
+            torrent.DownloadId,
             torrent.Name,
             (ushort)rule.MaxStrikes,
             StrikeType.Stalled,
@@ -96,7 +100,7 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
             if (currentSpeed.Bytes < minSpeed.Bytes)
             {
                 bool shouldRemove = await _striker.StrikeAndCheckLimit(
-                    torrent.Hash,
+                    torrent.DownloadId,
                     torrent.Name,
                     (ushort)rule.MaxStrikes,
                     StrikeType.SlowSpeed
@@ -121,7 +125,7 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
             if (currentTime.Time.TotalSeconds > maxTime.Time.TotalSeconds && maxTime.Time.TotalSeconds > 0)
             {
                 bool shouldRemove = await _striker.StrikeAndCheckLimit(
-                    torrent.Hash,
+                    torrent.DownloadId,
                     torrent.Name,
                     (ushort)rule.MaxStrikes,
                     StrikeType.SlowTime
@@ -192,7 +196,7 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
             );
         }
 
-        await _striker.ResetStrikeAsync(torrent.Hash, torrent.Name, StrikeType.Stalled);
+        await _striker.ResetStrikeAsync(torrent.DownloadId, torrent.Name, StrikeType.Stalled);
     }
 
     private async Task ResetSlowStrikesAsync(
@@ -206,7 +210,7 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
             return;
         }
 
-        await _striker.ResetStrikeAsync(torrent.Hash, torrent.Name, strikeType);
+        await _striker.ResetStrikeAsync(torrent.DownloadId, torrent.Name, strikeType);
     }
 
     private async Task<(bool HasProgress, long PreviousDownloaded, long CurrentDownloaded)> GetDownloadProgressAsync(ITorrentItemWrapper torrent)
@@ -214,16 +218,18 @@ public class QueueRuleEvaluator : IQueueRuleEvaluator
         long currentDownloaded = Math.Max(0, torrent.DownloadedBytes);
 
         var downloadItem = await _context.DownloadItems
-            .FirstOrDefaultAsync(d => d.DownloadId == torrent.Hash);
+            .FirstOrDefaultAsync(d => d.DownloadId == torrent.DownloadId);
 
         if (downloadItem is null)
         {
             return (false, 0, currentDownloaded);
         }
 
+        bool isDryRun = await _dryRunInterceptor.IsDryRunEnabled();
+
         // Get the most recent strike for this download item (Stalled type) to check progress
         var mostRecentStrike = await _context.Strikes
-            .Where(s => s.DownloadItemId == downloadItem.Id && s.Type == StrikeType.Stalled)
+            .Where(s => s.DownloadItemId == downloadItem.Id && s.Type == StrikeType.Stalled && s.IsDryRun == isDryRun)
             .OrderByDescending(s => s.CreatedAt)
             .FirstOrDefaultAsync();
 

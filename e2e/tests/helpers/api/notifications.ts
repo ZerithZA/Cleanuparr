@@ -7,7 +7,9 @@ export type NotificationProviderType =
   | 'telegram'
   | 'discord'
   | 'pushover'
-  | 'gotify';
+  | 'gotify'
+  | 'webhook'
+  | 'email';
 
 export class NotificationsApi {
   constructor(private readonly client: ApiClient) {}

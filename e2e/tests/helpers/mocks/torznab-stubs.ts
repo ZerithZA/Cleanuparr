@@ -10,12 +10,16 @@ import type { Mapping } from './wiremock-client';
  * A test adds the release it wants grabbed, plus the torrent that release points at.
  */
 
-/** Torznab search mode. Sonarr sends `tvsearch`, Radarr sends `movie`. */
-export type TorznabSearchMode = 'tvsearch' | 'movie' | 'search';
+/** Torznab search mode. Sonarr sends `tvsearch`, Radarr sends `movie`, Lidarr sends `music`, Chaptarr sends `book`. */
+export type TorznabSearchMode = 'tvsearch' | 'movie' | 'music' | 'book' | 'search';
 
 /** Torznab category. The seeded arrs are configured for the parent categories. */
 export const TORZNAB_TV_CATEGORY = 5040;
 export const TORZNAB_MOVIE_CATEGORY = 2040;
+export const TORZNAB_XXX_CATEGORY = 6040;
+export const TORZNAB_AUDIO_CATEGORY = 3040;
+export const TORZNAB_AUDIOBOOK_CATEGORY = 3030;
+export const TORZNAB_EBOOK_CATEGORY = 7020;
 
 /**
  * The advertised release size.
@@ -38,6 +42,8 @@ export interface TorznabRelease {
   category: number;
   /** Path segment the release's download link points at, under /dl. */
   file: string;
+  /** Extra torznab id attributes, e.g. tvdbid or tmdbid, for a by-ID match. */
+  attrs?: Record<string, string | number>;
 }
 
 function feed(releases: TorznabRelease[]): string {
@@ -53,7 +59,10 @@ function feed(releases: TorznabRelease[]): string {
       <enclosure url="${TEST_CONFIG.mocks.indexerUrl}/dl/${release.file}" length="${ADVERTISED_SIZE_BYTES}" type="application/x-bittorrent" />
       <torznab:attr name="category" value="${release.category}" />
       <torznab:attr name="seeders" value="20" />
-      <torznab:attr name="peers" value="25" />
+      <torznab:attr name="peers" value="25" />${Object.entries(release.attrs ?? {})
+        .map(([name, value]) => `
+      <torznab:attr name="${name}" value="${value}" />`)
+        .join('')}
     </item>`,
     )
     .join('');
@@ -114,6 +123,11 @@ export interface GrabbableRelease {
   mappings: Mapping[];
 }
 
+/** Keeps the link path free of characters the arr would percent-encode, which WireMock matches raw. */
+function torrentFile(title: string): string {
+  return `${title.replace(/[^A-Za-z0-9.-]/g, '.')}.torrent`;
+}
+
 /**
  * Builds a release the arr can grab: a torrent, a search hit, a download link.
  *
@@ -125,7 +139,7 @@ export function grabbableRelease(
   title: string,
   category: number,
 ): GrabbableRelease {
-  const file = `${title}.torrent`;
+  const file = torrentFile(title);
   const torrent = buildSingleFileTorrent(TORRENT_SOURCE_DIR, title, 32_768, 'http://127.0.0.1:6969/announce');
 
   return {
@@ -134,6 +148,32 @@ export function grabbableRelease(
     mappings: [
       torznabSearchStub(mode, [{ title, category, file }]),
       torznabTorrentStub(file, torrent.metainfo),
+    ],
+  };
+}
+
+/**
+ * Builds several grabbable releases that share one search feed.
+ *
+ * WireMock keeps one feed per search mode.
+ * A spec that needs two grabbable items advertises both in that one feed.
+ */
+export function grabbableReleases(
+  mode: TorznabSearchMode,
+  titles: string[],
+  category: number,
+): { downloadIds: string[]; mappings: Mapping[] } {
+  const built = titles.map((title) => ({ title, release: grabbableRelease(mode, title, category) }));
+
+  return {
+    downloadIds: built.map((entry) => entry.release.downloadId),
+    mappings: [
+      torznabSearchStub(
+        mode,
+        built.map((entry) => ({ title: entry.title, category, file: torrentFile(entry.title) })),
+      ),
+      // Index 1 of each release's mappings is its own torrent stub.
+      ...built.map((entry) => entry.release.mappings[1]),
     ],
   };
 }

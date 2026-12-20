@@ -1,9 +1,5 @@
-using System.Collections.Concurrent;
-using System.Text.RegularExpressions;
 using Cleanuparr.Domain.Entities.RTorrent.Response;
 using Cleanuparr.Domain.Enums;
-using Cleanuparr.Infrastructure.Features.Context;
-using Cleanuparr.Persistence.Models.Configuration.MalwareBlocker;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
@@ -11,18 +7,18 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
 public partial class RTorrentService
 {
     /// <inheritdoc/>
-    public override async Task<BlockFilesResult> BlockUnwantedFilesAsync(string hash, IReadOnlyList<string> ignoredDownloads)
+    public async Task<FileBlockingLookup> FindForFileBlockingAsync(string downloadId, IReadOnlyList<string> ignoredDownloads)
     {
         // rTorrent uses uppercase hashes
-        hash = hash.ToUpperInvariant();
+        downloadId = downloadId.ToUpperInvariant();
 
-        RTorrentTorrent? download = await _client.GetTorrentAsync(hash);
+        RTorrentTorrent? download = await _client.GetTorrentAsync(downloadId);
         BlockFilesResult result = new();
 
         if (download?.Hash is null)
         {
-            _logger.LogDebug("failed to find torrent {hash} in the {name} download client", hash, _downloadClientConfig.Name);
-            return result;
+            _logger.LogDebug("failed to find torrent {DownloadId} in the {Name} download client", downloadId, _downloadClientConfig.Name);
+            return new DecidedFileBlocking(result);
         }
 
         result.IsPrivate = download.IsPrivate == 1;
@@ -30,119 +26,52 @@ public partial class RTorrentService
         SetDownloadClientContext();
 
         // Get trackers for ignore check
-        var trackers = await _client.GetTrackersAsync(hash);
-        var torrentWrapper = new RTorrentItemWrapper(download, trackers);
-        result.Torrent = torrentWrapper;
+        var trackers = await _client.GetTrackersAsync(downloadId);
+        var torrentWrapper = new RTorrentItemWrapper(download, trackers, _timeProvider, _downloadClientConfig.UseFloodTags);
+        result.Item = torrentWrapper;
 
         if (ignoredDownloads.Count > 0 && torrentWrapper.IsIgnored(ignoredDownloads))
         {
             _logger.LogInformation("skip | download is ignored | {name}", download.Name);
-            return result;
+            return new DecidedFileBlocking(result);
         }
 
-        var malwareBlockerConfig = ContextProvider.Get<ContentBlockerConfig>();
+        return new ScanFileBlocking(result, downloadId, download.Name);
+    }
 
-        if (malwareBlockerConfig.IgnorePrivate && download.IsPrivate == 1)
-        {
-            _logger.LogDebug("skip files check | download is private | {name}", download.Name);
-            return result;
-        }
-
+    /// <inheritdoc/>
+    public async Task<IReadOnlyList<BlockableFile>?> GetBlockableFilesAsync(ScanFileBlocking scan)
+    {
         List<RTorrentFile> files;
 
         try
         {
-            files = await _client.GetTorrentFilesAsync(hash);
+            files = await _client.GetTorrentFilesAsync(scan.DownloadId);
         }
         catch (Exception exception)
         {
-            _logger.LogDebug(exception, "failed to find files in the download client | {name}", download.Name);
-            return result;
+            _logger.LogDebug(exception, "failed to find files in the download client | {Name}", scan.Name);
+            return null;
         }
 
         if (files.Count == 0)
         {
-            return result;
+            return null;
         }
 
-        bool hasPriorityUpdates = false;
-        long totalFiles = 0;
-        long totalUnwantedFiles = 0;
-
-        InstanceType instanceType = (InstanceType)ContextProvider.Get<object>(nameof(InstanceType));
-        BlocklistType blocklistType = _blocklistProvider.GetBlocklistType(instanceType);
-        ConcurrentBag<string> patterns = _blocklistProvider.GetPatterns(instanceType);
-        ConcurrentBag<Regex> regexes = _blocklistProvider.GetRegexes(instanceType);
-
-        List<(int Index, int Priority)> priorityUpdates = [];
-
-        foreach (var file in files)
-        {
-            totalFiles++;
-            string fileName = Path.GetFileName(file.Path);
-
-            if (result.ShouldRemove)
-            {
-                continue;
-            }
-
-            if (file.Priority == 0)
-            {
-                _logger.LogTrace("File is already skipped | {file}", file.Path);
-                totalUnwantedFiles++;
-                continue;
-            }
-
-            if (!_filenameEvaluator.IsValid(fileName, blocklistType, patterns, regexes))
-            {
-                totalUnwantedFiles++;
-                hasPriorityUpdates = true;
-                priorityUpdates.Add((file.Index, 0));
-                _logger.LogInformation("unwanted file found | {file}", file.Path);
-
-                if (malwareBlockerConfig.DeleteIfAnyFileBlocked)
-                {
-                    _logger.LogDebug("at least one file is blocked for {name}", download.Name);
-                    result.ShouldRemove = true;
-                    result.DeleteReason = DeleteReason.AtLeastOneFileBlocked;
-                    return result;
-                }
-
-                continue;
-            }
-
-            _logger.LogTrace("File is valid | {file}", file.Path);
-        }
-
-        if (result.ShouldRemove)
-        {
-            return result;
-        }
-
-        if (!hasPriorityUpdates)
-        {
-            return result;
-        }
-
-        if (totalUnwantedFiles == totalFiles)
-        {
-            _logger.LogDebug("All files are blocked for {name}", download.Name);
-            result.ShouldRemove = true;
-            result.DeleteReason = DeleteReason.AllFilesBlocked;
-        }
-
-        _logger.LogDebug("Marking {count} unwanted files as skipped for {name}", priorityUpdates.Count, download.Name);
-
-        foreach (var (index, priority) in priorityUpdates)
-        {
-            await _dryRunInterceptor.InterceptAsync(() => SetFilePriority(hash, index, priority));
-        }
-
-        return result;
+        return files
+            .Select(file => new BlockableFile(file.Index, Path.GetFileName(file.Path), file.Path, file.Priority == 0
+                ? FileBlockAction.AlreadySkipped
+                : FileBlockAction.CheckBlocklist))
+            .ToList();
     }
 
-    protected virtual async Task SetFilePriority(string hash, int index, int priority)
+    /// <inheritdoc/>
+    public async Task MarkFilesAsSkippedAsync(ScanFileBlocking scan, IReadOnlyList<int> indices, DeleteReason reason)
     {
-        await _client.SetFilePriorityAsync(hash, index, priority);
+        foreach (int index in indices)
+        {
+            await _client.SetFilePriorityAsync(scan.DownloadId, index, 0);
+        }
     }
 }

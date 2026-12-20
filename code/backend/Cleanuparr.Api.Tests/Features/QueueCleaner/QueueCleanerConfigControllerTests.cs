@@ -1,5 +1,6 @@
 using System.Net;
 using Cleanuparr.Api.Features.QueueCleaner.Contracts.Requests;
+using Cleanuparr.Api.Features.QueueCleaner.Contracts.Responses;
 using Cleanuparr.Api.Features.QueueCleaner.Controllers;
 using Cleanuparr.Api.Tests.TestHelpers;
 using Cleanuparr.Domain.Enums;
@@ -57,7 +58,7 @@ public class QueueCleanerConfigControllerTests : IDisposable
 
         // Assert
         var ok = result.ShouldBeOfType<OkObjectResult>();
-        ok.Value.ShouldBeOfType<QueueCleanerConfig>();
+        ok.Value.ShouldBeOfType<QueueCleanerConfigResponse>();
     }
 
     [Fact]
@@ -119,7 +120,7 @@ public class QueueCleanerConfigControllerTests : IDisposable
         };
 
         // Act / Assert
-        await Should.ThrowAsync<Cleanuparr.Domain.Exceptions.ValidationException>(
+        await Should.ThrowAsync<Cleanuparr.Domain.Exceptions.CustomValidationException>(
             () => _controller.UpdateQueueCleanerConfig(request));
         await _jobManagementService.DidNotReceive().StartJob(Arg.Any<JobType>(), Arg.Any<Cleanuparr.Infrastructure.Models.JobSchedule?>(), Arg.Any<string?>());
     }
@@ -138,7 +139,7 @@ public class QueueCleanerConfigControllerTests : IDisposable
         };
 
         // Act + Assert
-        await Should.ThrowAsync<System.ComponentModel.DataAnnotations.ValidationException>(
+        await Should.ThrowAsync<Cleanuparr.Domain.Exceptions.CustomValidationException>(
             () => _controller.UpdateQueueCleanerConfig(request));
     }
 
@@ -322,5 +323,29 @@ public class QueueCleanerConfigControllerTests : IDisposable
         // Assert
         var objectResult = result.ShouldBeOfType<ObjectResult>();
         objectResult.StatusCode.ShouldBe(StatusCodes.Status400BadRequest);
+    }
+
+    [Fact]
+    public async Task GetQueueCleanerConfig_ReturnsTheSavedForceImportSettings()
+    {
+        // Arrange
+        UpdateQueueCleanerConfigRequest request = new()
+        {
+            Enabled = true,
+            CronExpression = "0 0/5 * * * ?",
+            FailedImport = new FailedImportConfig { ForceImport = true, ForceImportMaxTries = 7 },
+            IgnoredDownloads = [],
+        };
+
+        await _controller.UpdateQueueCleanerConfig(request);
+
+        // Act
+        IActionResult result = await _controller.GetQueueCleanerConfig();
+
+        // Assert
+        OkObjectResult ok = result.ShouldBeOfType<OkObjectResult>();
+        QueueCleanerConfigResponse response = ok.Value.ShouldBeOfType<QueueCleanerConfigResponse>();
+        response.FailedImport.ForceImport.ShouldBeTrue();
+        response.FailedImport.ForceImportMaxTries.ShouldBe((ushort)7);
     }
 }

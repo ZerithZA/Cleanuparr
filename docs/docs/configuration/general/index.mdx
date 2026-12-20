@@ -132,7 +132,7 @@ Seconds to wait before timing out HTTP requests to *arrs, download clients, and 
 SSL certificate validation for HTTPS connections.
 
 **Options:**
-- **Enabled:** Validate all SSL certificates
+- **Enabled:** Validate all SSL certificates. Self-signed certificates fail unless the host is `localhost`
 - **Disabled for Local Addresses:** Skip validation for local/private IP addresses only
 - **Disabled:** Skip all validation (not recommended)
 
@@ -224,6 +224,14 @@ Controls how long strike data is retained using a **sliding window**. Strikes fo
 <Note>
 Lower values clean up strikes faster, but may cause Cleanuparr to re-strike downloads it has already dealt with. This value needs to be adjusted based on your Queue Cleaner run interval.
 </Note>
+
+</ConfigSection>
+
+<ConfigSection
+  title="History Retention"
+>
+
+How many days Cleanuparr keeps recorded events before deleting them. Default is `365`, and the range is `1` to `3650`.
 
 </ConfigSection>
 

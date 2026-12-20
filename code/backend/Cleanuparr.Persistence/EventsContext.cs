@@ -26,6 +26,8 @@ public class EventsContext : DbContext
 
     public DbSet<SeekerHistory> SeekerHistory { get; set; }
 
+    public DbSet<SeekerCycle> SeekerCycles { get; set; }
+
     public DbSet<SearchQueueItem> SearchQueue { get; set; }
 
     public DbSet<CustomFormatScoreEntry> CustomFormatScoreEntries { get; set; }
@@ -92,6 +94,9 @@ public class EventsContext : DbContext
 
         modelBuilder.Entity<AppEvent>(entity =>
         {
+            entity.Property(e => e.ItemHash)
+                .HasConversion(new LowercaseStringConverter());
+
             entity.HasOne(e => e.Strike)
                 .WithMany()
                 .HasForeignKey(e => e.StrikeId)
@@ -103,12 +108,6 @@ public class EventsContext : DbContext
                 .OnDelete(DeleteBehavior.SetNull);
         });
 
-        modelBuilder.Entity<Strike>(entity =>
-        {
-            entity.Property(e => e.Type)
-                .HasConversion(new LowercaseEnumConverter<StrikeType>());
-        });
-
         modelBuilder.Entity<ManualEvent>(entity =>
         {
             // Race-proof gate: at most one UNRESOLVED event per (Type, ItemHash).
@@ -118,9 +117,20 @@ public class EventsContext : DbContext
                 .HasFilter(_provider.GetUnresolvedEventFilter());
         });
 
+        modelBuilder.Entity<DownloadItem>(entity =>
+        {
+            entity.Property(d => d.DownloadId)
+                .HasConversion(new LowercaseStringConverter());
+        });
+
         modelBuilder.Entity<SeekerHistory>(entity =>
         {
-            entity.HasIndex(s => new { s.ArrInstanceId, s.ExternalItemId, s.ItemType, s.SeasonNumber, s.CycleId }).IsUnique();
+            entity.HasIndex(s => new { s.ArrInstanceId, s.ExternalItemId, s.ItemType, s.SeasonNumber, s.EpisodeId, s.IsDryRun }).IsUnique();
+        });
+
+        modelBuilder.Entity<SeekerCycle>(entity =>
+        {
+            entity.HasIndex(s => s.ArrInstanceId);
         });
 
         modelBuilder.Entity<SearchQueueItem>(entity =>
@@ -145,29 +155,7 @@ public class EventsContext : DbContext
             entity.HasIndex(s => s.ArrInstanceId);
         });
 
-        foreach (var entityType in modelBuilder.Model.GetEntityTypes())
-        {
-            var enumProperties = entityType.ClrType.GetProperties()
-                .Where(p => !p.IsDefined(typeof(System.ComponentModel.DataAnnotations.Schema.NotMappedAttribute), true))
-                .Where(p => p.PropertyType.IsEnum ||
-                            (p.PropertyType.IsGenericType &&
-                             p.PropertyType.GetGenericTypeDefinition() == typeof(Nullable<>) &&
-                             p.PropertyType.GetGenericArguments()[0].IsEnum));
-
-            foreach (var property in enumProperties)
-            {
-                var enumType = property.PropertyType.IsEnum 
-                    ? property.PropertyType 
-                    : property.PropertyType.GetGenericArguments()[0];
-
-                var converterType = typeof(LowercaseEnumConverter<>).MakeGenericType(enumType);
-                var converter = Activator.CreateInstance(converterType);
-
-                modelBuilder.Entity(entityType.ClrType)
-                    .Property(property.Name)
-                    .HasConversion((ValueConverter)converter);
-            }
-        }
+        modelBuilder.ApplyLowercaseEnumConversions();
     }
     
     private void SetDbContextOptions(DbContextOptionsBuilder optionsBuilder)

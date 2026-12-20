@@ -1,4 +1,3 @@
-using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Entities.RTorrent.Response;
 using Cleanuparr.Domain.Enums;
 using Microsoft.Extensions.Logging;
@@ -8,19 +7,19 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
 public partial class RTorrentService
 {
     /// <inheritdoc/>
-    public override async Task<DownloadCheckResult> ShouldRemoveFromArrQueueAsync(string hash, IReadOnlyList<string> ignoredDownloads)
+    public async Task<QueueItemLookup> FindQueueItemAsync(string downloadId, IReadOnlyList<string> ignoredDownloads)
     {
         // rTorrent uses uppercase hashes
-        hash = hash.ToUpperInvariant();
+        downloadId = downloadId.ToUpperInvariant();
 
         DownloadCheckResult result = new();
 
-        RTorrentTorrent? download = await _client.GetTorrentAsync(hash);
+        RTorrentTorrent? download = await _client.GetTorrentAsync(downloadId);
 
         if (string.IsNullOrEmpty(download?.Hash))
         {
-            _logger.LogDebug("Failed to find torrent {hash} in the {name} download client", hash, _downloadClientConfig.Name);
-            return result;
+            _logger.LogDebug("Failed to find torrent {DownloadId} in the {Name} download client", downloadId, _downloadClientConfig.Name);
+            return new DecidedLookup(result);
         }
 
         result.IsPrivate = download.IsPrivate == 1;
@@ -28,25 +27,25 @@ public partial class RTorrentService
         SetDownloadClientContext();
 
         // Get trackers for ignore check
-        var trackers = await _client.GetTrackersAsync(hash);
-        RTorrentItemWrapper torrent = new(download, trackers);
-        result.Torrent = torrent;
+        var trackers = await _client.GetTrackersAsync(downloadId);
+        RTorrentItemWrapper torrent = new(download, trackers, _timeProvider, _downloadClientConfig.UseFloodTags);
+        result.Item = torrent;
 
         if (torrent.IsIgnored(ignoredDownloads))
         {
             _logger.LogInformation("skip | download is ignored | {name}", torrent.Name);
-            return result;
+            return new DecidedLookup(result);
         }
 
         List<RTorrentFile> files;
         try
         {
-            files = await _client.GetTorrentFilesAsync(hash);
+            files = await _client.GetTorrentFilesAsync(downloadId);
         }
         catch (Exception exception)
         {
             _logger.LogDebug(exception, "failed to find files in the download client | {name}", torrent.Name);
-            return result;
+            return new DecidedLookup(result);
         }
 
         // Check if all files are skipped (priority = 0)
@@ -59,52 +58,9 @@ public partial class RTorrentService
             result.ShouldRemove = true;
             result.DeleteReason = DeleteReason.AllFilesSkipped;
             result.DeleteFromClient = true;
-            return result;
+            return new DecidedLookup(result);
         }
 
-        // remove if download is stuck
-        (result.ShouldRemove, result.DeleteReason, result.DeleteFromClient, result.ChangeCategory) = await EvaluateDownloadRemoval(torrent);
-
-        return result;
-    }
-
-    private async Task<(bool, DeleteReason, bool, bool)> EvaluateDownloadRemoval(ITorrentItemWrapper wrapper)
-    {
-        (bool ShouldRemove, DeleteReason Reason, bool DeleteFromClient, bool ChangeCategory) result = await CheckIfSlow(wrapper);
-
-        if (result.ShouldRemove)
-        {
-            return result;
-        }
-
-        return await CheckIfStuck(wrapper);
-    }
-
-    private async Task<(bool ShouldRemove, DeleteReason Reason, bool DeleteFromClient, bool ChangeCategory)> CheckIfSlow(ITorrentItemWrapper wrapper)
-    {
-        if (!wrapper.IsDownloading())
-        {
-            _logger.LogTrace("skip slow check | download is not in downloading state | {name}", wrapper.Name);
-            return (false, DeleteReason.None, false, false);
-        }
-
-        if (wrapper.DownloadSpeed <= 0)
-        {
-            _logger.LogTrace("skip slow check | download speed is 0 | {name}", wrapper.Name);
-            return (false, DeleteReason.None, false, false);
-        }
-
-        return await _queueRuleEvaluator.EvaluateSlowRulesAsync(wrapper);
-    }
-
-    private async Task<(bool ShouldRemove, DeleteReason Reason, bool DeleteFromClient, bool ChangeCategory)> CheckIfStuck(ITorrentItemWrapper wrapper)
-    {
-        if (!wrapper.IsStalled())
-        {
-            _logger.LogTrace("skip stalled check | download is not in stalled state | {name}", wrapper.Name);
-            return (false, DeleteReason.None, false, false);
-        }
-
-        return await _queueRuleEvaluator.EvaluateStallRulesAsync(wrapper);
+        return new EvaluateLookup(result, torrent);
     }
 }

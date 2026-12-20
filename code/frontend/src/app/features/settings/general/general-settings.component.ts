@@ -1,6 +1,6 @@
 import { Component, ChangeDetectionStrategy, inject, signal, computed, effect, untracked, viewChildren } from '@angular/core';
-import { rxResource } from '@angular/core/rxjs-interop';
 import { form, required, min, max, validate, FormField } from '@angular/forms/signals';
+import { NgIcon } from '@ng-icons/core';
 import { PageHeaderComponent } from '@layout/page-header/page-header.component';
 import {
   CardComponent, ButtonComponent, ToggleComponent,
@@ -9,12 +9,15 @@ import {
   type SelectOption,
 } from '@ui';
 import { GeneralConfigApi } from '@core/api/general-config.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
+import { SystemStatusService } from '@core/services/system-status.service';
 import { ConfirmService } from '@core/services/confirm.service';
 import { GeneralConfig } from '@shared/models/general-config.model';
 import { CertificateValidationType, LogEventLevel } from '@shared/models/enums';
 import { HasPendingChanges } from '@core/guards/pending-changes.guard';
-import { DeferredLoader } from '@shared/utils/loading.util';
+import { createSettingsResource, saveSettings } from '@shared/utils/settings-resource.util';
+import { createDirtyTracker } from '@shared/utils/dirty-tracker.util';
 
 const CERT_OPTIONS: SelectOption[] = [
   { label: 'Enabled', value: CertificateValidationType.Enabled },
@@ -60,7 +63,7 @@ interface GeneralSettingsFormModel {
   selector: 'app-general-settings',
   standalone: true,
   imports: [
-    PageHeaderComponent, CardComponent, ButtonComponent,
+    NgIcon, PageHeaderComponent, CardComponent, ButtonComponent,
     ToggleComponent, NumberInputComponent, SelectComponent, ChipInputComponent,
     AccordionComponent, EmptyStateComponent, LoadingStateComponent, FormField,
   ],
@@ -71,19 +74,28 @@ interface GeneralSettingsFormModel {
 export class GeneralSettingsComponent implements HasPendingChanges {
   private readonly api = inject(GeneralConfigApi);
   private readonly toast = inject(ToastService);
+  private readonly systemStatus = inject(SystemStatusService);
   private readonly confirmService = inject(ConfirmService);
   private readonly chipInputs = viewChildren(ChipInputComponent);
 
-  private readonly savedSnapshot = signal('');
+  private readonly savedDryRun = signal<boolean | null>(null);
 
-  private readonly configResource = rxResource({
-    stream: () => this.api.get(),
+  /** The toggle differs from the mode the server runs with until the save succeeds. */
+  readonly dryRunPending = computed(() => {
+    const saved = this.savedDryRun();
+    return saved !== null && this.genForm.dryRun().value() !== saved;
   });
+
+  private readonly settings = createSettingsResource({
+    load: () => this.api.get(),
+    errorMessage: 'Failed to load general settings',
+  });
+  private readonly configResource = this.settings.resource;
 
   readonly certOptions = CERT_OPTIONS;
   readonly logLevelOptions = LOG_LEVEL_OPTIONS;
-  readonly loader = new DeferredLoader();
-  readonly loadError = computed(() => !!this.configResource.error());
+  readonly loader = this.settings.loader;
+  readonly loadError = this.settings.loadError;
   readonly saving = signal(false);
   readonly saved = signal(false);
 
@@ -174,6 +186,9 @@ export class GeneralSettingsComponent implements HasPendingChanges {
     this.genForm().invalid() || this.chipInputs().some(c => c.hasUncommittedInput())
   );
 
+  private readonly dirtyTracker = createDirtyTracker(this.model);
+  readonly dirty = this.dirtyTracker.dirty;
+
   constructor() {
     effect(() => {
       const config = this.configResource.hasValue() ? this.configResource.value() : undefined;
@@ -181,6 +196,7 @@ export class GeneralSettingsComponent implements HasPendingChanges {
         return;
       }
       untracked(() => {
+        this.savedDryRun.set(config.dryRun);
         this.model.set({
           displaySupportBanner: config.displaySupportBanner,
           dryRun: config.dryRun,
@@ -205,27 +221,13 @@ export class GeneralSettingsComponent implements HasPendingChanges {
           logArchiveRetainedCount: config.log?.archiveRetainedCount ?? 3,
           logArchiveTimeLimitHours: config.log?.archiveTimeLimitHours ?? 720,
         });
-        this.savedSnapshot.set(this.buildSnapshot());
+        this.dirtyTracker.markSaved();
       });
-    });
-
-    effect(() => {
-      if (this.configResource.error()) {
-        this.toast.error('Failed to load general settings');
-      }
-    });
-
-    effect(() => {
-      if (this.configResource.isLoading()) {
-        this.loader.start();
-      } else {
-        this.loader.stop();
-      }
     });
   }
 
   retry(): void {
-    this.configResource.reload();
+    this.settings.retry();
   }
 
   save(): void {
@@ -259,30 +261,19 @@ export class GeneralSettingsComponent implements HasPendingChanges {
       },
     };
 
-    this.saving.set(true);
-    this.api.update(config).subscribe({
-      next: () => {
-        this.toast.success('General settings saved');
-        this.saving.set(false);
-        this.saved.set(true);
-        setTimeout(() => this.saved.set(false), 1500);
-        this.savedSnapshot.set(this.buildSnapshot());
-      },
-      error: () => {
-        this.toast.error('Failed to save general settings');
-        this.saving.set(false);
+    saveSettings({
+      request: this.api.update(config),
+      toast: this.toast,
+      saving: this.saving,
+      saved: this.saved,
+      successMessage: 'General settings saved',
+      onSaved: () => {
+        this.dirtyTracker.markSaved(m);
+        this.savedDryRun.set(m.dryRun);
+        this.systemStatus.refresh();
       },
     });
   }
-
-  private buildSnapshot(): string {
-    return JSON.stringify(this.model());
-  }
-
-  readonly dirty = computed(() => {
-    const saved = this.savedSnapshot();
-    return saved !== '' && saved !== this.buildSnapshot();
-  });
 
   hasPendingChanges(): boolean {
     return this.dirty();
@@ -307,8 +298,8 @@ export class GeneralSettingsComponent implements HasPendingChanges {
         this.toast.success(`Purged ${result.deletedStrikes} strikes`);
         this.purgingStrikes.set(false);
       },
-      error: () => {
-        this.toast.error('Failed to purge strikes');
+      error: (err: ApiError) => {
+        this.toast.error(err.message);
         this.purgingStrikes.set(false);
       },
     });

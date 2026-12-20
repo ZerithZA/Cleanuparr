@@ -1,4 +1,6 @@
 ﻿using Cleanuparr.Domain.Entities.Arr;
+using System.Threading.Channels;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Domain.Entities.LazyLibrarian;
 using Cleanuparr.Domain.Entities;
@@ -6,6 +8,7 @@ using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
+using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.Ollama;
@@ -16,6 +19,7 @@ using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.General;
+using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -54,13 +58,15 @@ public class QueueCleanerTests : IDisposable
             _logger,
             _fixture.DataContext,
             _fixture.Cache,
-            _fixture.MessageBus,
+            _fixture.RemovalQueue.Writer,
             _fixture.ArrClientFactory,
-            _fixture.ArrQueueIterator,
+            _fixture.ArrQueueReader,
             _fixture.DownloadServiceFactory,
             _fixture.EventPublisher,
             _fixture.DryRunInterceptor,
             _connectivityChecker,
+            _fixture.ForceImportService,
+            _fixture.QueueCheckService,
             _fixture.LazyLibrarianServiceQC,
             _fixture.AiImportBudget
         );
@@ -82,10 +88,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Warning, "no internet connectivity");
-        await _fixture.ArrQueueIterator
+        _logger.HasLogContaining(LogLevel.Warning, "no internet connectivity").ShouldBeTrue();
+        await _fixture.ArrQueueReader
             .DidNotReceive()
-            .Iterate(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>(), Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>());
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>());
     }
 
     [Fact]
@@ -100,13 +106,9 @@ public class QueueCleanerTests : IDisposable
             .GetClient(Arg.Any<InstanceType>(), Arg.Any<float>())
             .Returns(mockArrClient);
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(Task.CompletedTask);
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
@@ -114,7 +116,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - no debug message about no active stall rules
-        _logger.DidNotReceiveLogContaining(LogLevel.Debug, "No active stall rules found");
+        _logger.HasNoLogContaining(LogLevel.Debug, "No active stall rules found").ShouldBeTrue();
     }
 
     [Fact]
@@ -127,7 +129,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Debug, "No active stall rules found");
+        _logger.HasLogContaining(LogLevel.Debug, "No active stall rules found").ShouldBeTrue();
     }
 
     [Fact]
@@ -142,13 +144,9 @@ public class QueueCleanerTests : IDisposable
             .GetClient(Arg.Any<InstanceType>(), Arg.Any<float>())
             .Returns(mockArrClient);
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(Task.CompletedTask);
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
@@ -156,7 +154,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - no debug message about no active slow rules
-        _logger.DidNotReceiveLogContaining(LogLevel.Debug, "No active slow rules found");
+        _logger.HasNoLogContaining(LogLevel.Debug, "No active slow rules found").ShouldBeTrue();
     }
 
     [Fact]
@@ -169,7 +167,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Debug, "No active slow rules found");
+        _logger.HasLogContaining(LogLevel.Debug, "No active slow rules found").ShouldBeTrue();
     }
 
     [Fact]
@@ -184,13 +182,9 @@ public class QueueCleanerTests : IDisposable
             .GetClient(Arg.Any<InstanceType>(), Arg.Any<float>())
             .Returns(mockArrClient);
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(Task.CompletedTask);
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
@@ -235,17 +229,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -253,7 +239,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Information, "download is ignored");
+        _logger.HasLogContaining(LogLevel.Information, "download is ignored").ShouldBeTrue();
     }
 
     [Fact]
@@ -286,17 +272,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -304,7 +282,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Information, "download is ignored");
+        _logger.HasLogContaining(LogLevel.Information, "download is ignored").ShouldBeTrue();
     }
 
     [Fact]
@@ -336,17 +314,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -354,7 +324,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Debug, "already marked for removal");
+        _logger.HasLogContaining(LogLevel.Debug, "already marked for removal").ShouldBeTrue();
     }
 
     [Fact]
@@ -389,25 +359,17 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult { Found = true, ShouldRemove = false });
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -420,7 +382,7 @@ public class QueueCleanerTests : IDisposable
 
         // Assert
         await mockDownloadService.Received(1)
-            .ShouldRemoveFromArrQueueAsync("torrent-download-id", Arg.Any<List<string>>());
+            .FindQueueItemAsync("torrent-download-id", Arg.Any<List<string>>());
     }
 
     [Fact]
@@ -448,32 +410,24 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -485,10 +439,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(1);
     }
 
     [Fact]
@@ -516,32 +467,24 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -590,25 +533,17 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult { Found = false });
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = false }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -620,7 +555,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Warning, "Download not found in any torrent client");
+        _logger.HasLogContaining(LogLevel.Warning, "Download not found in any torrent client").ShouldBeTrue();
     }
 
     [Fact]
@@ -655,25 +590,17 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult { Found = true, ShouldRemove = false });
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -691,6 +618,610 @@ public class QueueCleanerTests : IDisposable
             false,
             Arg.Any<short>(),
             false
+        );
+    }
+
+    #region Upgrade status pushed to context
+
+    // ContextProvider is AsyncLocal: a value set in ProcessInstanceAsync is gone once ExecuteAsync returns.
+    // Capture IsUpgrade inside the download service callback, where the context still holds it.
+    [Fact]
+    public async Task ProcessInstanceAsync_CapableClientUpgrade_PushesTrueToContext()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var mockArrClient = Substitute.For<IArrClient, IUpgradeDetectionCapable>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        ((IUpgradeDetectionCapable)mockArrClient).IsUpgrade(Arg.Any<IReadOnlyList<QueueRecord>>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "upgrade-download-id",
+            Title = "Upgrade Download",
+            Protocol = "torrent",
+            SeriesId = 1,
+            EpisodeId = 1,
+            Episode = new QueueEpisode { HasFile = true },
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        object? capturedIsUpgrade = "not captured";
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(_ =>
+            {
+                capturedIsUpgrade = ContextProvider.Get(ContextProvider.Keys.IsUpgrade);
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+            });
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        capturedIsUpgrade.ShouldBe(true);
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_CapableClientNew_PushesFalseToContext()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var mockArrClient = Substitute.For<IArrClient, IUpgradeDetectionCapable>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        ((IUpgradeDetectionCapable)mockArrClient).IsUpgrade(Arg.Any<IReadOnlyList<QueueRecord>>()).Returns(false);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "new-download-id",
+            Title = "New Download",
+            Protocol = "torrent",
+            SeriesId = 1,
+            EpisodeId = 1,
+            Episode = new QueueEpisode { HasFile = false },
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        object? capturedIsUpgrade = "not captured";
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(_ =>
+            {
+                capturedIsUpgrade = ContextProvider.Get(ContextProvider.Keys.IsUpgrade);
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+            });
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        capturedIsUpgrade.ShouldBe(false);
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_CapableClientMixedGroup_PushesNullToContext()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var mockArrClient = Substitute.For<IArrClient, IUpgradeDetectionCapable>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        ((IUpgradeDetectionCapable)mockArrClient).IsUpgrade(Arg.Any<IReadOnlyList<QueueRecord>>()).Returns((bool?)null);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "mixed-download-id",
+            Title = "Mixed Download",
+            Protocol = "torrent",
+            SeriesId = 1,
+            EpisodeId = 1,
+            Episode = new QueueEpisode { HasFile = false },
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        object? capturedIsUpgrade = "not captured";
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(_ =>
+            {
+                capturedIsUpgrade = ContextProvider.Get(ContextProvider.Keys.IsUpgrade);
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+            });
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        capturedIsUpgrade.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_NonCapableClient_PushesNullToContext()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "non-capable-download-id",
+            Title = "Non Capable Download",
+            Protocol = "torrent",
+            SeriesId = 1,
+            EpisodeId = 1,
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        object? capturedIsUpgrade = "not captured";
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(_ =>
+            {
+                capturedIsUpgrade = ContextProvider.Get(ContextProvider.Keys.IsUpgrade);
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+            });
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        capturedIsUpgrade.ShouldBeNull();
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_CapableClientMissingContentId_PushesNullToContext()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var queueCleanerConfig = _fixture.DataContext.QueueCleanerConfigs.First();
+        queueCleanerConfig.ProcessNoContentId = true;
+        _fixture.DataContext.SaveChanges();
+
+        var mockArrClient = Substitute.For<IArrClient, IUpgradeDetectionCapable>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(false);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "missing-content-id-download",
+            Title = "Missing Content Id",
+            Protocol = "torrent",
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        object? capturedIsUpgrade = "not captured";
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(_ =>
+            {
+                capturedIsUpgrade = ContextProvider.Get(ContextProvider.Keys.IsUpgrade);
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+            });
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        capturedIsUpgrade.ShouldBeNull();
+        ((IUpgradeDetectionCapable)mockArrClient).DidNotReceive().IsUpgrade(Arg.Any<IReadOnlyList<QueueRecord>>());
+    }
+
+    #endregion
+
+    [Theory]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public async Task ProcessInstanceAsync_WhenUsenetDownloadNotFound_HonoursSkipIfNotFoundInClient(bool skipIfNotFound, int expectedChecks)
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext, "Test SABnzbd", DownloadClientTypeName.Sabnzbd);
+
+        QueueCleanerConfig queueCleanerConfig = _fixture.DataContext.QueueCleanerConfigs.First();
+        queueCleanerConfig.FailedImport = queueCleanerConfig.FailedImport with { SkipIfNotFoundInClient = skipIfNotFound };
+        _fixture.DataContext.SaveChanges();
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.ShouldRemoveFromQueue(
+            Arg.Any<InstanceType>(),
+            Arg.Any<QueueRecord>(),
+            Arg.Any<bool>(),
+            Arg.Any<short>()
+        ).Returns(false);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord queueRecord = new()
+        {
+            Id = 1,
+            DownloadId = "SABnzbd_nzo_missing",
+            Title = "Missing Usenet Download",
+            Protocol = "usenet",
+            SeriesId = 1,
+            EpisodeId = 1
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        IMockDownloadService mockDownloadService = _fixture.CreateMockDownloadService("Test SABnzbd", DownloadClientTypeName.Sabnzbd);
+        mockDownloadService
+            .FindQueueItemAsync(
+                Arg.Any<string>(),
+                Arg.Any<List<string>>()
+            )
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = false }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        _logger.HasLogContaining(LogLevel.Warning, "Download not found in any usenet client").ShouldBeTrue();
+        await mockArrClient.Received(expectedChecks).ShouldRemoveFromQueue(
+            InstanceType.Sonarr,
+            queueRecord,
+            Arg.Any<bool>(),
+            Arg.Any<short>()
+        );
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_WhenForceImportDefers_SkipsTheFailedImportCheck()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        _fixture.ForceImportService
+            .TryImportAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>(), Arg.Any<QueueRecord>())
+            .Returns(ForceImportOutcome.Deferred);
+
+        QueueRecord queueRecord = new()
+        {
+            Id = 1,
+            DownloadId = "download-id",
+            Title = "Test Download",
+            Protocol = "torrent",
+            SeriesId = 1,
+            EpisodeId = 1
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        await mockArrClient.DidNotReceive().ShouldRemoveFromQueue(
+            Arg.Any<InstanceType>(),
+            Arg.Any<QueueRecord>(),
+            Arg.Any<bool>(),
+            Arg.Any<short>()
+        );
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_ReconcilesForceImportsWithEveryQueuedDownload()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord[] page = [
+            new() { Id = 1, DownloadId = "first", Title = "First", Protocol = "torrent", SeriesId = 1, EpisodeId = 1 },
+            new() { Id = 2, DownloadId = "second", Title = "Second", Protocol = "torrent", SeriesId = 1, EpisodeId = 2 },
+        ];
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns(page.ToList());
+
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        await _fixture.ForceImportService
+            .Received(1)
+            .ReconcileAsync(
+                Arg.Any<IArrClient>(),
+                Arg.Any<ArrInstance>(),
+                Arg.Is<IReadOnlySet<string>>(ids => ids.Contains("first") && ids.Contains("second"))
+            );
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_WhenPackRecordsAreNotAdjacent_ChecksDownloadServiceOnlyOnce()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord packEp2 = new() { Id = 1, DownloadId = "pack-download-id", Title = "Pack S01E02", Protocol = "torrent", SeriesId = 1, EpisodeId = 2 };
+        QueueRecord otherDownload = new() { Id = 2, DownloadId = "other-download-id", Title = "Other Download", Protocol = "torrent", SeriesId = 1, EpisodeId = 20 };
+        QueueRecord packEp3 = new() { Id = 3, DownloadId = "pack-download-id", Title = "Pack S01E03", Protocol = "torrent", SeriesId = 1, EpisodeId = 3 };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([packEp2, otherDownload, packEp3]);
+
+        IMockDownloadService mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        await mockDownloadService.Received(1)
+            .FindQueueItemAsync("pack-download-id", Arg.Any<List<string>>());
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_WhenPackRecordsAreNotAdjacent_ChecksFailedImportOnlyOnce()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.ShouldRemoveFromQueue(
+            Arg.Any<InstanceType>(),
+            Arg.Any<QueueRecord>(),
+            Arg.Any<bool>(),
+            Arg.Any<short>()
+        ).Returns(false);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord packEp2 = new() { Id = 1, DownloadId = "pack-download-id", Title = "Pack S01E02", Protocol = "torrent", SeriesId = 1, EpisodeId = 2 };
+        QueueRecord otherDownload = new() { Id = 2, DownloadId = "other-download-id", Title = "Other Download", Protocol = "torrent", SeriesId = 1, EpisodeId = 20 };
+        QueueRecord packEp3 = new() { Id = 3, DownloadId = "pack-download-id", Title = "Pack S01E03", Protocol = "torrent", SeriesId = 1, EpisodeId = 3 };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([packEp2, otherDownload, packEp3]);
+
+        IMockDownloadService mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
+
+        // The unrelated download is removed outright, so it never reaches the failed-import check.
+        mockDownloadService
+            .FindQueueItemAsync("other-download-id", Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = true, DeleteReason = DeleteReason.Stalled }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        await mockArrClient.Received(1).ShouldRemoveFromQueue(
+            InstanceType.Sonarr,
+            Arg.Any<QueueRecord>(),
+            false,
+            Arg.Any<short>()
+        );
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_WhenPackRecordsAreNotAdjacentAndShouldRemove_PublishesOneRequestWithPackFlag()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        IArrClient mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord packEp2 = new() { Id = 1, DownloadId = "pack-download-id", Title = "Pack S01E02", Protocol = "torrent", SeriesId = 1, EpisodeId = 2, SeasonNumber = 1 };
+        QueueRecord otherDownload = new() { Id = 2, DownloadId = "other-download-id", Title = "Other Download", Protocol = "torrent", SeriesId = 1, EpisodeId = 20, SeasonNumber = 1 };
+        QueueRecord packEp3 = new() { Id = 3, DownloadId = "pack-download-id", Title = "Pack S01E03", Protocol = "torrent", SeriesId = 1, EpisodeId = 3, SeasonNumber = 1 };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([packEp2, otherDownload, packEp3]);
+
+        IMockDownloadService mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult
+            {
+                Found = true,
+                ShouldRemove = true,
+                IsPrivate = false,
+                DeleteFromClient = true,
+                DeleteReason = DeleteReason.Stalled
+            }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        QueueCleanerJob sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert - the pack flag true branch builds a season SearchItem instead of an episode one
+        List<QueueItemRemoveRequest> requests = [];
+
+        while (_fixture.RemovalQueue.Reader.TryRead(out QueueItemRemoveRequest? request))
+        {
+            requests.Add(request);
+        }
+
+        requests.ShouldContain(r =>
+            r.SeriesItem().SearchType == SeriesSearchType.Season &&
+            r.SeriesItem().Id == 1
         );
     }
 
@@ -726,25 +1257,17 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult { Found = true, ShouldRemove = false });
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -756,12 +1279,8 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.DeleteReason == DeleteReason.FailedImport
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.DeleteReason.ShouldBe(DeleteReason.FailedImport);
     }
 
     [Fact]
@@ -796,17 +1315,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -865,17 +1376,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -891,10 +1394,7 @@ public class QueueCleanerTests : IDisposable
             Arg.Any<short>(),
             Arg.Any<bool>()
         );
-        await _fixture.MessageBus.DidNotReceive().Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -937,17 +1437,9 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -964,10 +1456,7 @@ public class QueueCleanerTests : IDisposable
             Arg.Any<short>(),
             true
         );
-        await _fixture.MessageBus.DidNotReceive().Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -982,13 +1471,9 @@ public class QueueCleanerTests : IDisposable
             .GetClient(Arg.Any<InstanceType>(), Arg.Any<float>())
             .Returns(mockArrClient);
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(Task.CompletedTask);
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([]);
 
         var sut = CreateSut();
 
@@ -1023,17 +1508,9 @@ public class QueueCleanerTests : IDisposable
             Protocol = "torrent"
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -1041,12 +1518,9 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Information, "skip | item is missing the content id");
+        _logger.HasLogContaining(LogLevel.Information, "skip | item is missing the content id").ShouldBeTrue();
 
-        await _fixture.MessageBus.DidNotReceive().Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -1083,32 +1557,24 @@ public class QueueCleanerTests : IDisposable
             Protocol = "torrent"
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1120,13 +1586,9 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - SkipSearch must be true because the item has no content ID
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.SkipSearch == true &&
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.SkipSearch.ShouldBeTrue();
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     #endregion
@@ -1165,21 +1627,13 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
@@ -1195,7 +1649,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "Error checking download");
+        _logger.HasLogContaining(LogLevel.Error, "Error checking download").ShouldBeTrue();
     }
 
     #endregion
@@ -1228,11 +1682,11 @@ public class QueueCleanerTests : IDisposable
             MovieId = 1
         };
 
-        // Simulate race condition: add to cache when ShouldRemoveFromArrQueueAsync is called
+        // Simulate race condition: add to cache when FindQueueItemAsync is called
         // (after QueueCleaner's cache check but before PublishQueueItemRemoveRequest)
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
@@ -1242,31 +1696,23 @@ public class QueueCleanerTests : IDisposable
                 var cacheKey = CacheKeys.DownloadMarkedForRemoval(queueRecord.DownloadId, radarrInstance.Url);
                 _fixture.Cache.Set(cacheKey, true);
 
-                return new DownloadCheckResult
+                return Task.FromResult<QueueItemLookup>(new DecidedLookup(new DownloadCheckResult
                 {
                     Found = true,
                     ShouldRemove = true,
                     IsPrivate = false,
                     DeleteFromClient = true,
                     DeleteReason = DeleteReason.Stalled
-                };
+                }));
             });
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
             .Returns(mockDownloadService);
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var sut = CreateSut();
 
@@ -1274,13 +1720,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should log "skip removal request | already marked for removal" from GenericHandler
-        _logger.ReceivedLogContaining(LogLevel.Debug, "skip removal request");
+        _logger.HasLogContaining(LogLevel.Debug, "skip removal request").ShouldBeTrue();
 
         // Verify no publish was made
-        await _fixture.MessageBus.DidNotReceive().Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
@@ -1307,32 +1750,24 @@ public class QueueCleanerTests : IDisposable
             MovieId = 42
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1344,14 +1779,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should publish QueueItemRemoveRequest (not SeriesSearchItem)
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Radarr &&
-                r.ArrTarget().SearchItem.Id == 42 &&
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Radarr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(42);
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     [Fact]
@@ -1378,32 +1809,24 @@ public class QueueCleanerTests : IDisposable
             AlbumId = 123
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.SlowSpeed
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1415,14 +1838,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should publish QueueItemRemoveRequest with AlbumId
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Lidarr &&
-                r.ArrTarget().SearchItem.Id == 123 &&
-                r.DeleteReason == DeleteReason.SlowSpeed
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Lidarr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(123);
+        r.DeleteReason.ShouldBe(DeleteReason.SlowSpeed);
     }
 
     [Fact]
@@ -1449,32 +1868,24 @@ public class QueueCleanerTests : IDisposable
             BookId = 456
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1486,14 +1897,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should publish QueueItemRemoveRequest with BookId
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Readarr &&
-                r.ArrTarget().SearchItem.Id == 456 &&
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Readarr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(456);
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     [Fact]
@@ -1521,32 +1928,24 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 100
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1558,16 +1957,12 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should publish QueueItemRemoveRequest
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Whisparr &&
-                r.ArrTarget().SearchItem.Id == 100 && // EpisodeId
-                r.SeriesItem().SeriesId == 10 &&
-                r.SeriesItem().SearchType == SeriesSearchType.Episode &&
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Whisparr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(100); // EpisodeId
+        r.SeriesItem().SeriesId.ShouldBe(10);
+        r.SeriesItem().SearchType.ShouldBe(SeriesSearchType.Episode);
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     [Fact]
@@ -1594,32 +1989,24 @@ public class QueueCleanerTests : IDisposable
             MovieId = 42
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1631,14 +2018,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert - should publish QueueItemRemoveRequest with MovieId
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Whisparr &&
-                r.ArrTarget().SearchItem.Id == 42 && // MovieId
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Whisparr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(42); // MovieId
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     [Fact]
@@ -1678,32 +2061,24 @@ public class QueueCleanerTests : IDisposable
             SeasonNumber = 3
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([record1, record2]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([record1, record2]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
                 IsPrivate = false,
                 DeleteFromClient = true,
                 DeleteReason = DeleteReason.Stalled
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1716,16 +2091,68 @@ public class QueueCleanerTests : IDisposable
 
         // Assert - should publish QueueItemRemoveRequest with Season search type
         // because multiple records with the same download ID indicate a pack
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.Instance.ArrConfig.Type == InstanceType.Whisparr &&
-                r.ArrTarget().SearchItem.Id == 3 && // SeasonNumber
-                r.SeriesItem().SeriesId == 10 &&
-                r.SeriesItem().SearchType == SeriesSearchType.Season &&
-                r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.Instance.ArrConfig.Type.ShouldBe(InstanceType.Whisparr);
+        r.ArrTarget().SearchItem.Id.ShouldBe(3); // SeasonNumber
+        r.SeriesItem().SeriesId.ShouldBe(10);
+        r.SeriesItem().SearchType.ShouldBe(SeriesSearchType.Season);
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
+    }
+
+    [Fact]
+    public async Task PublishQueueItemRemoveRequest_ForSportarrPack_AddsOneSearchItemPerOtherEvent()
+    {
+        // Arrange
+        TestDataContextFactory.AddSportarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
+
+        var mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sportarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        QueueRecord[] records = new[] { 100, 101, 0 }.Select((episodeId, index) => new QueueRecord
+        {
+            Id = index + 1,
+            DownloadId = "sportarr-pack-download-id",
+            Title = $"Sportarr Card Pack {index}",
+            Protocol = "torrent",
+            SeriesId = 10,
+            EpisodeId = episodeId,
+        }).ToArray();
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns(records.ToList());
+
+        var mockDownloadService = _fixture.CreateMockDownloadService();
+        mockDownloadService
+            .FindQueueItemAsync(Arg.Any<string>(), Arg.Any<List<string>>())
+            .Returns(new DecidedLookup(new DownloadCheckResult
+            {
+                Found = true,
+                ShouldRemove = true,
+                IsPrivate = false,
+                DeleteFromClient = true,
+                DeleteReason = DeleteReason.Stalled
+            }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        ArrRemovalTarget target = _fixture.RemovalQueue.ShouldHaveSingle().ArrTarget();
+        target.SearchItem.Id.ShouldBe(100);
+        target.AdditionalSearchItems.Select(item => item.Id).ShouldBe([101]);
     }
 
     #endregion
@@ -1772,28 +2199,20 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
             // IsPrivate=false ensures the failed-import path computes
             // removeFromClient = !changeCategory && (!IsPrivate || DeletePrivate) = !changeCategory && true.
             // So RemoveFromClient == false in the assertion is only satisfiable due to changeCategory=true.
-            .Returns(new DownloadCheckResult { Found = true, ShouldRemove = false, IsPrivate = false });
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false, IsPrivate = false }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1805,14 +2224,73 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.DeleteReason == DeleteReason.FailedImport &&
-                r.ArrTarget().ChangeCategory == true &&
-                r.ArrTarget().RemoveFromClient == false
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.DeleteReason.ShouldBe(DeleteReason.FailedImport);
+        r.ArrTarget().ChangeCategory.ShouldBeTrue();
+        r.ArrTarget().RemoveFromClient.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task ProcessInstanceAsync_WhenFailedImportWithChangeCategoryOnUsenet_PublishesRequestWithoutChangeCategoryAndRemoveFromClientTrue()
+    {
+        // Arrange
+        TestDataContextFactory.AddSonarrInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext, "Test SABnzbd", DownloadClientTypeName.Sabnzbd);
+
+        var queueCleanerConfig = _fixture.DataContext.QueueCleanerConfigs.First();
+        queueCleanerConfig.FailedImport = queueCleanerConfig.FailedImport with { ChangeCategory = true, DeletePrivate = false };
+        _fixture.DataContext.SaveChanges();
+
+        var mockArrClient = Substitute.For<IArrClient>();
+        mockArrClient.IsRecordValid(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.HasContentId(Arg.Any<QueueRecord>()).Returns(true);
+        mockArrClient.ShouldRemoveFromQueue(
+            Arg.Any<InstanceType>(),
+            Arg.Any<QueueRecord>(),
+            Arg.Any<bool>(),
+            Arg.Any<short>()
+        ).Returns(true);
+
+        _fixture.ArrClientFactory
+            .GetClient(InstanceType.Sonarr, Arg.Any<float>())
+            .Returns(mockArrClient);
+
+        var queueRecord = new QueueRecord
+        {
+            Id = 1,
+            DownloadId = "failed-import-change-category-usenet",
+            Title = "Failed Import Change Category Usenet",
+            Protocol = "usenet",
+            SeriesId = 1,
+            EpisodeId = 1
+        };
+
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
+
+        var mockDownloadService = _fixture.CreateMockDownloadService("Test SABnzbd", DownloadClientTypeName.Sabnzbd);
+        mockDownloadService
+            .FindQueueItemAsync(
+                Arg.Any<string>(),
+                Arg.Any<List<string>>()
+            )
+            .Returns(new DecidedLookup(new DownloadCheckResult { Found = true, ShouldRemove = false, IsPrivate = false }));
+
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(mockDownloadService);
+
+        var sut = CreateSut();
+
+        // Act
+        await sut.ExecuteAsync();
+
+        // Assert
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.DeleteReason.ShouldBe(DeleteReason.FailedImport);
+        r.ArrTarget().ChangeCategory.ShouldBeFalse();
+        r.ArrTarget().RemoveFromClient.ShouldBeTrue();
     }
 
     [Fact]
@@ -1840,25 +2318,17 @@ public class QueueCleanerTests : IDisposable
             EpisodeId = 1
         };
 
-        _fixture.ArrQueueIterator
-            .Iterate(
-                Arg.Any<IArrClient>(),
-                Arg.Any<ArrInstance>(),
-                Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-            )
-            .Returns(async ci =>
-            {
-                var callback = ci.ArgAt<Func<IReadOnlyList<QueueRecord>, Task>>(2);
-                await callback([queueRecord]);
-            });
+        _fixture.ArrQueueReader
+            .ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>())
+            .Returns([queueRecord]);
 
         var mockDownloadService = _fixture.CreateMockDownloadService();
         mockDownloadService
-            .ShouldRemoveFromArrQueueAsync(
+            .FindQueueItemAsync(
                 Arg.Any<string>(),
                 Arg.Any<List<string>>()
             )
-            .Returns(new DownloadCheckResult
+            .Returns(new DecidedLookup(new DownloadCheckResult
             {
                 Found = true,
                 ShouldRemove = true,
@@ -1866,7 +2336,7 @@ public class QueueCleanerTests : IDisposable
                 DeleteFromClient = true,
                 ChangeCategory = true,
                 DeleteReason = DeleteReason.Stalled,
-            });
+            }));
 
         _fixture.DownloadServiceFactory
             .GetDownloadService(Arg.Any<DownloadClientConfig>())
@@ -1878,14 +2348,10 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.DeleteReason == DeleteReason.Stalled &&
-                r.ArrTarget().ChangeCategory == true &&
-                r.ArrTarget().RemoveFromClient == false
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
+        r.ArrTarget().ChangeCategory.ShouldBeTrue();
+        r.ArrTarget().RemoveFromClient.ShouldBeFalse();
     }
 
     #endregion
@@ -1911,9 +2377,9 @@ public class QueueCleanerTests : IDisposable
         TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
 
         ITorrentItemWrapper torrent = Substitute.For<ITorrentItemWrapper>();
-        torrent.Hash.Returns("torrent-hash");
+        torrent.DownloadId.Returns("torrent-hash");
 
-        IDownloadService downloadService = _fixture.CreateMockDownloadService();
+        var downloadService = _fixture.CreateMockDownloadService();
         DownloadClientConfig clientConfig = downloadService.ClientConfig;
 
         LazyLibrarianRemovalDecision decision = new()
@@ -1923,7 +2389,7 @@ public class QueueCleanerTests : IDisposable
             RemoveFromClient = removeFromClient,
             DownloadClient = clientConfig,
             DownloadService = downloadService,
-            Torrent = torrent,
+            Download = torrent,
         };
 
         IReadOnlyList<LazyLibrarianRemovalDecision> decisions = [decision];
@@ -1955,14 +2421,10 @@ public class QueueCleanerTests : IDisposable
 
         // Assert
         await downloadService.Received(1).DeleteDownload(torrent, true);
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                r.LazyTarget().RemovedFromClient
-                && r.LazyTarget().Item.Books.Single().BookId == "OL7353617M"
-                && r.DeleteReason == DeleteReason.Stalled
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.LazyTarget().RemovedFromClient.ShouldBeTrue();
+        r.LazyTarget().Item.Books.Single().BookId.ShouldBe("OL7353617M");
+        r.DeleteReason.ShouldBe(DeleteReason.Stalled);
     }
 
     [Fact]
@@ -1978,12 +2440,8 @@ public class QueueCleanerTests : IDisposable
 
         // Assert
         await downloadService.DidNotReceive().DeleteDownload(Arg.Any<ITorrentItemWrapper>(), Arg.Any<bool>());
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r =>
-                !r.LazyTarget().RemovedFromClient
-            ),
-            Arg.Any<CancellationToken>()
-        );
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.LazyTarget().RemovedFromClient.ShouldBeFalse();
     }
 
     [Fact]
@@ -2001,52 +2459,43 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.DidNotReceive().Publish(
-            Arg.Any<QueueItemRemoveRequest>(),
-            Arg.Any<CancellationToken>()
-        );
+        _fixture.RemovalQueue.Reader.Count.ShouldBe(0);
     }
 
     [Fact]
-    public async Task ProcessInstanceAsync_LazyLibrarian_KeepsGoingWhenOneRemovalCannotBePublished()
+    public async Task ProcessInstanceAsync_LazyLibrarian_DeletesAFailedSabnzbdDownloadFromTheClient()
     {
-        // Arrange: the first torrent is already deleted, so a failed publish must not skip the second book.
-        (IDownloadService downloadService, ITorrentItemWrapper torrent) = StubLazyLibrarianDecision();
-        LazyLibrarianQueueItem second = CreateBookItem() with { DownloadId = "torrent-hash-2" };
+        // Arrange: a SABnzbd Failed job is a removal decision like any torrent one, but Download is a plain usenet item.
+        TestDataContextFactory.AddLazyLibrarianInstance(_fixture.DataContext);
+        TestDataContextFactory.AddDownloadClient(_fixture.DataContext);
 
-        ITorrentItemWrapper secondTorrent = Substitute.For<ITorrentItemWrapper>();
-        secondTorrent.Hash.Returns("torrent-hash-2");
+        IDownloadItem nzbItem = Substitute.For<IDownloadItem>();
+        nzbItem.DownloadId.Returns("nzo-hash");
 
+        var downloadService = _fixture.CreateMockDownloadService(typeName: DownloadClientTypeName.Sabnzbd);
         DownloadClientConfig clientConfig = downloadService.ClientConfig;
-        IReadOnlyList<LazyLibrarianRemovalDecision> decisions =
-        [
-            new LazyLibrarianRemovalDecision
-            {
-                Item = CreateBookItem(),
-                DeleteReason = DeleteReason.Stalled,
-                RemoveFromClient = true,
-                DownloadClient = clientConfig,
-                DownloadService = downloadService,
-                Torrent = torrent,
-            },
-            new LazyLibrarianRemovalDecision
-            {
-                Item = second,
-                DeleteReason = DeleteReason.Stalled,
-                RemoveFromClient = true,
-                DownloadClient = clientConfig,
-                DownloadService = downloadService,
-                Torrent = secondTorrent,
-            },
-        ];
+
+        LazyLibrarianRemovalDecision decision = new()
+        {
+            Item = CreateBookItem() with { DownloadId = "nzo-hash", Source = LazyLibrarianSource.Sabnzbd },
+            DeleteReason = DeleteReason.DownloadFailed,
+            RemoveFromClient = true,
+            DownloadClient = clientConfig,
+            DownloadService = downloadService,
+            Download = nzbItem,
+        };
 
         _fixture.LazyLibrarianServiceQC
             .EvaluateAsync(Arg.Any<ArrInstance>(), Arg.Any<IReadOnlyList<IDownloadService>>(), Arg.Any<IReadOnlyList<string>>())
-            .Returns(decisions);
+            .Returns([decision]);
 
-        _fixture.MessageBus
-            .Publish(Arg.Is<QueueItemRemoveRequest>(r => r.Target.DownloadId == "torrent-hash"), Arg.Any<CancellationToken>())
-            .Returns(Task.FromException(new Exception("bus is down")));
+        _fixture.DownloadServiceFactory
+            .GetDownloadService(Arg.Any<DownloadClientConfig>())
+            .Returns(downloadService);
+
+        _fixture.DryRunInterceptor
+            .InterceptAsync(Arg.Any<Func<Task>>(), Arg.Any<string?>())
+            .Returns(ci => ((Func<Task>)ci[0])());
 
         var sut = CreateSut();
 
@@ -2054,14 +2503,14 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.MessageBus.Received(1).Publish(
-            Arg.Is<QueueItemRemoveRequest>(r => r.Target.DownloadId == "torrent-hash-2"),
-            Arg.Any<CancellationToken>()
-        );
+        await downloadService.Received(1).DeleteDownload(nzbItem, true);
+        QueueItemRemoveRequest r = _fixture.RemovalQueue.ShouldHaveSingle();
+        r.LazyTarget().RemovedFromClient.ShouldBeTrue();
+        r.DeleteReason.ShouldBe(DeleteReason.DownloadFailed);
     }
 
     [Fact]
-    public async Task ProcessInstanceAsync_LazyLibrarian_DoesNotUseTheArrQueueIterator()
+    public async Task ProcessInstanceAsync_LazyLibrarian_DoesNotUseTheArrQueueReader()
     {
         // Arrange
         StubLazyLibrarianDecision();
@@ -2071,11 +2520,7 @@ public class QueueCleanerTests : IDisposable
         await sut.ExecuteAsync();
 
         // Assert
-        await _fixture.ArrQueueIterator.DidNotReceive().Iterate(
-            Arg.Any<IArrClient>(),
-            Arg.Any<ArrInstance>(),
-            Arg.Any<Func<IReadOnlyList<QueueRecord>, Task>>()
-        );
+        await _fixture.ArrQueueReader.DidNotReceive().ReadAllAsync(Arg.Any<IArrClient>(), Arg.Any<ArrInstance>());
     }
 
     #endregion

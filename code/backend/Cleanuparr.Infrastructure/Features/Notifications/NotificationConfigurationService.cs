@@ -1,4 +1,4 @@
-using Cleanuparr.Domain.Enums;
+﻿using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Notifications.Models;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Notification;
@@ -90,10 +90,20 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
                 .Include(p => p.TelegramConfiguration)
                 .Include(p => p.DiscordConfiguration)
                 .Include(p => p.GotifyConfiguration)
+                .Include(p => p.WebhookConfiguration)
+                .Include(p => p.EmailConfiguration)
                 .AsNoTracking()
                 .ToListAsync();
 
-            var dtos = providers.Select(MapToDto).ToList();
+            List<NotificationConfig> known = providers.Where(p => !EnumSentinel.IsUnknown(p.Type)).ToList();
+            if (known.Count != providers.Count)
+            {
+                _logger.LogWarning(
+                    "Skipped {Count} notification provider(s) of a type this version does not support",
+                    providers.Count - known.Count);
+            }
+
+            var dtos = known.Select(MapToDto).ToList();
 
             await _cacheSemaphore.WaitAsync();
             try
@@ -105,7 +115,7 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
                 _cacheSemaphore.Release();
             }
 
-            _logger.LogDebug("Loaded {count} notification providers", dtos.Count);
+            _logger.LogDebug("Loaded {Count} notification providers", dtos.Count);
         }
         catch (Exception ex)
         {
@@ -131,9 +141,15 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
             OnSlowStrike = config.OnSlowStrike,
             OnQueueItemDeleted = config.OnQueueItemDeleted,
             OnDownloadCleaned = config.OnDownloadCleaned,
+            OnDownloadStopped = config.OnDownloadStopped,
             OnCategoryChanged = config.OnCategoryChanged,
             OnSearchTriggered = config.OnSearchTriggered,
-            OnSearchItemGrabbed = config.OnSearchItemGrabbed
+            OnSearchItemGrabbed = config.OnSearchItemGrabbed,
+            OnForceImported = config.OnForceImported,
+            OnErroredStrike = config.OnErroredStrike,
+            OnSeekerCycleCompleted = config.OnSeekerCycleCompleted,
+            OnOrphanedFileMoved = config.OnOrphanedFileMoved,
+            OnOrphanedFilePurged = config.OnOrphanedFilePurged
         };
 
         var configuration = config.Type switch
@@ -145,6 +161,8 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
             NotificationProviderType.Telegram => config.TelegramConfiguration,
             NotificationProviderType.Discord => config.DiscordConfiguration,
             NotificationProviderType.Gotify => config.GotifyConfiguration,
+            NotificationProviderType.Webhook => config.WebhookConfiguration,
+            NotificationProviderType.Email => config.EmailConfiguration,
             _ => throw new ArgumentOutOfRangeException(nameof(config), $"Config type for provider type {config.Type.ToString()} is not registered")
         };
 
@@ -154,6 +172,7 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
             Name = config.Name,
             Type = config.Type,
             IsEnabled = config.IsEnabled && config.IsConfigured && config.HasAnyEventEnabled,
+            IncludeImages = config.IncludeImages,
             Events = events,
             Configuration = configuration ?? new object()
         };
@@ -168,9 +187,15 @@ public sealed class NotificationConfigurationService : INotificationConfiguratio
             NotificationEventType.SlowSpeedStrike or NotificationEventType.SlowTimeStrike => events.OnSlowStrike,
             NotificationEventType.QueueItemDeleted => events.OnQueueItemDeleted,
             NotificationEventType.DownloadCleaned => events.OnDownloadCleaned,
+            NotificationEventType.DownloadStopped => events.OnDownloadStopped,
             NotificationEventType.CategoryChanged => events.OnCategoryChanged,
             NotificationEventType.SearchTriggered => events.OnSearchTriggered,
             NotificationEventType.SearchItemGrabbed => events.OnSearchItemGrabbed,
+            NotificationEventType.ForceImported => events.OnForceImported,
+            NotificationEventType.ErroredStrike => events.OnErroredStrike,
+            NotificationEventType.SeekerCycleCompleted => events.OnSeekerCycleCompleted,
+            NotificationEventType.OrphanedFileMoved => events.OnOrphanedFileMoved,
+            NotificationEventType.OrphanedFilePurged => events.OnOrphanedFilePurged,
             NotificationEventType.Test => true,
             _ => throw new ArgumentOutOfRangeException(nameof(eventType), $"Provider type {eventType} is not yet registered")
         };

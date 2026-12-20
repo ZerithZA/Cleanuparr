@@ -1,8 +1,8 @@
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
 using Shouldly;
 using Xunit;
-using ValidationException = Cleanuparr.Domain.Exceptions.ValidationException;
 
 namespace Cleanuparr.Persistence.Tests.Models.Configuration.QueueCleaner;
 
@@ -76,7 +76,7 @@ public sealed class FailedImportConfigTests
             Patterns = ["pattern"]
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("The minimum value for failed imports max strikes must be 3");
     }
 
@@ -107,7 +107,7 @@ public sealed class FailedImportConfigTests
             Patterns = []
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("At least one pattern must be specified when using the Include pattern mode");
     }
 
@@ -162,8 +162,78 @@ public sealed class FailedImportConfigTests
             Patterns = []
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("The minimum value for failed imports max strikes must be 3");
+    }
+
+    #endregion
+
+    #region Validate - ForceImportMaxTries Validation
+
+    [Fact]
+    public void Validate_WithForceImportAndZeroMaxTries_ThrowsValidationException()
+    {
+        FailedImportConfig config = new()
+        {
+            MaxStrikes = 0,
+            ForceImport = true,
+            ForceImportMaxTries = 0,
+        };
+
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
+        exception.Message.ShouldBe("Force import max tries must be at least 1");
+    }
+
+    [Fact]
+    public void Validate_WithForceImportAndTooManyMaxTries_ThrowsValidationException()
+    {
+        FailedImportConfig config = new()
+        {
+            MaxStrikes = 0,
+            ForceImport = true,
+            ForceImportMaxTries = 5001,
+        };
+
+        CustomValidationException exception = Should.Throw<CustomValidationException>(() => config.Validate());
+        exception.Message.ShouldBe("Force import max tries must be at most 5000");
+    }
+
+    [Fact]
+    public void Validate_WithForceImportOffAndZeroMaxTries_DoesNotThrow()
+    {
+        FailedImportConfig config = new()
+        {
+            MaxStrikes = 0,
+            ForceImport = false,
+            ForceImportMaxTries = 0,
+        };
+
+        Should.NotThrow(() => config.Validate());
+    }
+
+    [Fact]
+    public void Validate_WithForceImportAndOneMaxTry_DoesNotThrow()
+    {
+        FailedImportConfig config = new()
+        {
+            MaxStrikes = 0,
+            ForceImport = true,
+            ForceImportMaxTries = 1,
+        };
+
+        Should.NotThrow(() => config.Validate());
+    }
+
+    [Fact]
+    public void Validate_WithForceImportAndDefaultMaxTries_DoesNotThrow()
+    {
+        FailedImportConfig config = new()
+        {
+            MaxStrikes = 0,
+            ForceImport = true,
+        };
+
+        Should.NotThrow(() => config.Validate());
     }
 
     #endregion
@@ -235,7 +305,7 @@ public sealed class FailedImportConfigTests
             DeletePrivate = true,
         };
 
-        var exception = Should.Throw<ValidationException>(() => config.Validate());
+        var exception = Should.Throw<CustomValidationException>(() => config.Validate());
         exception.Message.ShouldBe("Cannot enable both deletion and category changing");
     }
 

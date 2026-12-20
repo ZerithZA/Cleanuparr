@@ -2,11 +2,12 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { provideHttpClient } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { QueueCleanerApi } from '@core/api/queue-cleaner.api';
-import { ConfirmService } from '@core/services/confirm.service';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
+import { ConfirmService } from '@core/services/confirm.service';
 import { QueueCleanerConfig } from '@shared/models/queue-cleaner-config.model';
 import { SlowRule, StallRule } from '@shared/models/queue-rule.model';
-import { PatternMode, ScheduleUnit, TorrentPrivacyType } from '@shared/models/enums';
+import { PatternMode, QueueRuleContentType, ScheduleUnit, TorrentPrivacyType } from '@shared/models/enums';
 import { QueueCleanerComponent } from './queue-cleaner.component';
 
 const CONFIG: QueueCleanerConfig = {
@@ -22,6 +23,8 @@ const CONFIG: QueueCleanerConfig = {
     skipIfNotFoundInClient: true,
     patterns: ['unpack'],
     changeCategory: false,
+    forceImport: false,
+    forceImportMaxTries: 3,
   },
   aiImport: {
     enabled: false,
@@ -37,6 +40,7 @@ const CONFIG: QueueCleanerConfig = {
     targetMessagePrefix: 'Found matching series via grab history',
   },
   downloadingMetadataMaxStrikes: 6,
+  errored: { maxStrikes: 0, ignorePrivate: false, deletePrivate: false, changeCategory: false },
 };
 
 const STALL_RULES: StallRule[] = [
@@ -46,6 +50,7 @@ const STALL_RULES: StallRule[] = [
     enabled: true,
     maxStrikes: 3,
     privacyType: TorrentPrivacyType.Both,
+    contentType: QueueRuleContentType.All,
     minCompletionPercentage: 0,
     maxCompletionPercentage: 100,
     deletePrivateTorrentsFromClient: false,
@@ -61,6 +66,7 @@ const SLOW_RULES: SlowRule[] = [
     enabled: true,
     maxStrikes: 5,
     privacyType: TorrentPrivacyType.Both,
+    contentType: QueueRuleContentType.All,
     minCompletionPercentage: 0,
     maxCompletionPercentage: 50,
     deletePrivateTorrentsFromClient: false,
@@ -87,12 +93,16 @@ function createApi(config: QueueCleanerConfig, stall: StallRule[], slow: SlowRul
   };
 }
 
+function createToast() {
+  return { success: vi.fn(), error: vi.fn() };
+}
+
 interface Setup {
   fixture: ComponentFixture<QueueCleanerComponent>;
   component: QueueCleanerComponent;
   api: ReturnType<typeof createApi>;
+  toast: { success: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
   confirm: ConfirmService;
-  toast: ToastService;
 }
 
 describe('QueueCleanerComponent', () => {
@@ -104,10 +114,20 @@ describe('QueueCleanerComponent', () => {
     config: QueueCleanerConfig = CONFIG,
     stall: StallRule[] = STALL_RULES,
     slow: SlowRule[] = SLOW_RULES,
-    api: ReturnType<typeof createApi> = createApi(config, stall, slow),
+    api?: ReturnType<typeof createApi>,
   ): Setup {
+    if (!api) {
+      api = createApi(config, stall, slow);
+    }
+
+    const toast = createToast();
+
     TestBed.configureTestingModule({
-      providers: [provideHttpClient(), { provide: QueueCleanerApi, useValue: api }],
+      providers: [
+        provideHttpClient(),
+        { provide: QueueCleanerApi, useValue: api },
+        { provide: ToastService, useValue: toast },
+      ],
     });
 
     const fixture = TestBed.createComponent(QueueCleanerComponent);
@@ -117,8 +137,8 @@ describe('QueueCleanerComponent', () => {
       fixture,
       component: fixture.componentInstance,
       api,
+      toast,
       confirm: TestBed.inject(ConfirmService),
-      toast: TestBed.inject(ToastService),
     };
   }
 
@@ -150,6 +170,7 @@ describe('QueueCleanerComponent', () => {
     expect(component.qcForm.failedPatterns().value()).toEqual(['unpack']);
     expect(component.qcForm.failedPatternMode().value()).toBe(PatternMode.Exclude);
     expect(component.qcForm.metadataMaxStrikes().value()).toBe(6);
+    expect(component.qcForm.erroredMaxStrikes().value()).toBe(0);
     expect(component.dirty()).toBe(false);
     expect(component.hasPendingChanges()).toBe(false);
   });
@@ -227,8 +248,12 @@ describe('QueueCleanerComponent', () => {
 
     expect(component.stallCoverage().hasGaps).toBe(false);
     expect(component.slowCoverage().gaps).toEqual([
-      { privacyType: TorrentPrivacyType.Public, from: 50, to: 100 },
-      { privacyType: TorrentPrivacyType.Private, from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Public, contentType: QueueRuleContentType.New, from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Public, contentType: QueueRuleContentType.Upgrade, from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Public, contentType: 'Unknown', from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Private, contentType: QueueRuleContentType.New, from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Private, contentType: QueueRuleContentType.Upgrade, from: 50, to: 100 },
+      { privacyType: TorrentPrivacyType.Private, contentType: 'Unknown', from: 50, to: 100 },
     ]);
 
     component.stallExpanded.set(true);
@@ -260,6 +285,27 @@ describe('QueueCleanerComponent', () => {
     fixture.detectChanges();
     expect(component.editingSlowRule()).toBeNull();
     expect(component.slowModalVisible()).toBe(true);
+  });
+
+  it('offers the applies-to select for both rule modals, defaulting new rules to All', () => {
+    const { fixture, component } = setup();
+
+    component.openStallModal();
+    fixture.detectChanges();
+    const stallSelect = fixture.nativeElement.querySelector(
+      'app-select[helpkey="queue-cleaner:stallRule.contentType"]',
+    );
+    expect(stallSelect).toBeTruthy();
+    expect(stallSelect.textContent).toContain('All');
+
+    component.stallModalVisible.set(false);
+    component.openSlowModal();
+    fixture.detectChanges();
+    const slowSelect = fixture.nativeElement.querySelector(
+      'app-select[helpkey="queue-cleaner:slowRule.contentType"]',
+    );
+    expect(slowSelect).toBeTruthy();
+    expect(slowSelect.textContent).toContain('All');
   });
 
   it('shows the empty state copy when a rule list is empty', () => {
@@ -333,6 +379,8 @@ describe('QueueCleanerComponent', () => {
         patterns: ['unpack'],
         patternMode: PatternMode.Exclude,
         changeCategory: false,
+        forceImport: false,
+        forceImportMaxTries: 3,
       },
       aiImport: {
         enabled: false,
@@ -348,9 +396,142 @@ describe('QueueCleanerComponent', () => {
         targetMessagePrefix: 'Found matching series via grab history',
       },
       downloadingMetadataMaxStrikes: 9,
+      errored: { maxStrikes: 0, ignorePrivate: false, deletePrivate: false, changeCategory: false },
     });
     expect(component.dirty()).toBe(false);
     expect(component.saved()).toBe(true);
+  });
+
+  it('disables the errored sub-toggles while max strikes is 0', () => {
+    const { fixture, component } = setup();
+
+    expect(component.qcForm.erroredIgnorePrivate().disabled()).toBe(true);
+    expect(component.qcForm.erroredChangeCategory().disabled()).toBe(true);
+    expect(component.qcForm.erroredDeletePrivate().disabled()).toBe(true);
+
+    component.qcForm.erroredMaxStrikes().value.set(3);
+    fixture.detectChanges();
+
+    expect(component.qcForm.erroredIgnorePrivate().disabled()).toBe(false);
+    expect(component.qcForm.erroredChangeCategory().disabled()).toBe(false);
+    expect(component.qcForm.erroredDeletePrivate().disabled()).toBe(false);
+  });
+
+  it('clears errored delete private when ignore private or change category turns on', () => {
+    const { fixture, component } = setup();
+
+    component.qcForm.erroredMaxStrikes().value.set(3);
+    component.qcForm.erroredDeletePrivate().value.set(true);
+    fixture.detectChanges();
+
+    component.qcForm.erroredIgnorePrivate().value.set(true);
+    fixture.detectChanges();
+
+    expect(component.qcForm.erroredDeletePrivate().value()).toBe(false);
+
+    component.qcForm.erroredIgnorePrivate().value.set(false);
+    component.qcForm.erroredDeletePrivate().value.set(true);
+    fixture.detectChanges();
+
+    component.qcForm.erroredChangeCategory().value.set(true);
+    fixture.detectChanges();
+
+    expect(component.qcForm.erroredDeletePrivate().value()).toBe(false);
+  });
+
+  it('sends the errored download settings', () => {
+    const { fixture, component, api } = setup();
+
+    component.qcForm.erroredMaxStrikes().value.set(5);
+    component.qcForm.erroredDeletePrivate().value.set(true);
+    fixture.detectChanges();
+
+    component.save();
+    fixture.detectChanges();
+
+    expect(api.updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        errored: { maxStrikes: 5, ignorePrivate: false, deletePrivate: true, changeCategory: false },
+      })
+    );
+  });
+
+  it('sends the force import toggle', () => {
+    const { fixture, component, api } = setup();
+
+    component.qcForm.failedForceImport().value.set(true);
+    fixture.detectChanges();
+
+    saveButton(fixture).click();
+    fixture.detectChanges();
+
+    expect(api.updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failedImport: expect.objectContaining({ forceImport: true }),
+      }),
+    );
+  });
+
+  it('falls back to three tries when the field is empty', () => {
+    const { fixture, component, api } = setup();
+
+    // An empty number input clears the field, and the save button is disabled until it is filled.
+    component.qcForm.failedForceImportMaxTries().value.set(null);
+    fixture.detectChanges();
+    component.save();
+
+    expect(api.updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failedImport: expect.objectContaining({ forceImportMaxTries: 3 }),
+      }),
+    );
+  });
+
+  it('sends the force import try limit', () => {
+    const { fixture, component, api } = setup();
+
+    component.qcForm.failedForceImport().value.set(true);
+    component.qcForm.failedForceImportMaxTries().value.set(5);
+    fixture.detectChanges();
+
+    saveButton(fixture).click();
+    fixture.detectChanges();
+
+    expect(api.updateConfig).toHaveBeenCalledWith(
+      expect.objectContaining({
+        failedImport: expect.objectContaining({ forceImportMaxTries: 5 }),
+      }),
+    );
+  });
+
+  it('rejects a force import try limit of zero', () => {
+    const { fixture, component } = setup();
+
+    component.qcForm.failedForceImport().value.set(true);
+    component.qcForm.failedForceImportMaxTries().value.set(0);
+    fixture.detectChanges();
+
+    expect(component.qcForm.failedForceImportMaxTries().errors().length).toBeGreaterThan(0);
+  });
+
+  it('locks the try limit while force import is off', () => {
+    const { fixture, component } = setup();
+
+    expect(component.qcForm.failedForceImportMaxTries().disabled()).toBe(true);
+
+    component.qcForm.failedForceImport().value.set(true);
+    fixture.detectChanges();
+
+    expect(component.qcForm.failedForceImportMaxTries().disabled()).toBe(false);
+  });
+
+  it('leaves force import available when striking is off', () => {
+    const { fixture, component } = setup();
+
+    component.qcForm.failedMaxStrikes().value.set(0);
+    fixture.detectChanges();
+
+    expect(component.qcForm.failedForceImport().disabled()).toBe(false);
   });
 
   it('falls back to three strikes on empty inputs and never deletes private when changing category', () => {
@@ -545,5 +726,100 @@ describe('QueueCleanerComponent', () => {
       .map((b) => (b as HTMLElement).textContent?.trim());
     expect(buttonTextsAfter).toContain('Test');
     expect(buttonTextsAfter).toContain('Reset Circuit Breaker');
+  });
+
+  // The API rejects 1 and 2 for all three, so the form must not let them through.
+  it.each([
+    ['erroredMaxStrikes'],
+    ['metadataMaxStrikes'],
+    ['failedMaxStrikes'],
+  ] as const)('rejects 1 and 2 for %s, accepts 0 and 3 or more', (field) => {
+    const { fixture, component } = setup();
+    const strikeField = () => component.qcForm[field]();
+
+    for (const rejected of [1, 2]) {
+      strikeField().value.set(rejected);
+      fixture.detectChanges();
+      expect(strikeField().errors()[0].message).toBe('Minimum value is 3 (or 0 to disable)');
+    }
+
+    for (const accepted of [0, 3, 10]) {
+      strikeField().value.set(accepted);
+      fixture.detectChanges();
+      expect(strikeField().errors().length).toBe(0);
+    }
+  });
+
+  it('shows the load error and recovers on retry', () => {
+    const api = {
+      state: { stall: STALL_RULES, slow: SLOW_RULES },
+      getConfig: vi.fn()
+        .mockReturnValueOnce(throwError(() => new Error('offline')))
+        .mockReturnValue(of(CONFIG)),
+      updateConfig: vi.fn(() => of(undefined)),
+      getStallRules: vi.fn(() => of(STALL_RULES)),
+      getSlowRules: vi.fn(() => of(SLOW_RULES)),
+      deleteStallRule: vi.fn(() => of(undefined)),
+      deleteSlowRule: vi.fn(() => of(undefined)),
+      resetAiImportCircuitBreaker: vi.fn(() => of({ message: '' })),
+      testOllamaConnection: vi.fn(() => of({ message: '', models: [] as string[] })),
+    };
+    const { fixture, component } = setup(CONFIG, STALL_RULES, SLOW_RULES, api);
+
+    expect(component.loadError()).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('Could not connect');
+
+    component.retry();
+    fixture.detectChanges();
+
+    expect(component.loadError()).toBe(false);
+    expect(component.qcForm.enabled().value()).toBe(true);
+    expect(api.getConfig).toHaveBeenCalledTimes(2);
+  });
+
+  it('renders the Usenet toggle checked and disabled, hides it when Enabled is off, and stays clean', () => {
+    const { fixture, component } = setup();
+
+    const usenetAccordion = fixture.nativeElement.querySelector('app-accordion:last-of-type');
+    expect(usenetAccordion?.textContent).toContain('Usenet');
+
+    component.usenetExpanded.set(true);
+    fixture.detectChanges();
+
+    const usenetToggle = fixture.nativeElement.querySelector('app-toggle[helpkey="queue-cleaner:usenet.removeFailed"] button');
+    expect(usenetToggle.getAttribute('aria-checked')).toBe('true');
+    expect(usenetToggle.disabled).toBe(true);
+    expect(component.dirty()).toBe(false);
+
+    component.qcForm.enabled().value.set(false);
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('app-toggle[helpkey="queue-cleaner:usenet.removeFailed"]')).toBeNull();
+  });
+
+  it('toasts which rule load failed alongside the backend message', () => {
+    const api = createApi(CONFIG, STALL_RULES, SLOW_RULES);
+    api.getStallRules.mockReturnValue(throwError(() => new ApiError('stall boom')));
+    api.getSlowRules.mockReturnValue(throwError(() => new ApiError('slow boom')));
+    const { toast } = setup(CONFIG, STALL_RULES, SLOW_RULES, api);
+
+    expect(toast.error).toHaveBeenCalledWith('Failed to load stall rules: stall boom');
+    expect(toast.error).toHaveBeenCalledWith('Failed to load slow rules: slow boom');
+  });
+
+  it('returns empty array for stallRules after load failure', () => {
+    const api = createApi(CONFIG, STALL_RULES, SLOW_RULES);
+    api.getStallRules.mockReturnValue(throwError(() => new ApiError('stall boom')));
+    const { component } = setup(CONFIG, STALL_RULES, SLOW_RULES, api);
+
+    expect(component.stallRules()).toEqual([]);
+  });
+
+  it('returns empty array for slowRules after load failure', () => {
+    const api = createApi(CONFIG, STALL_RULES, SLOW_RULES);
+    api.getSlowRules.mockReturnValue(throwError(() => new ApiError('slow boom')));
+    const { component } = setup(CONFIG, STALL_RULES, SLOW_RULES, api);
+
+    expect(component.slowRules()).toEqual([]);
   });
 });

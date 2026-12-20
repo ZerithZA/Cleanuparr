@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { loginAndGotoSettings, selectOption } from '../helpers/ui';
+import { addChip, loginAndGotoSettings, selectOption } from '../helpers/ui';
 
 // Behavior-parity spec for the Notifications provider modal (discriminated union over provider type).
 test.describe('Notifications UI', () => {
@@ -73,6 +73,62 @@ test.describe('Notifications UI', () => {
     await modal.locator('app-input').first().locator('input').fill('My Gotify'); // Name
     await serverUrl.locator('input').fill('https://gotify.example.com');
     await appToken.locator('input').fill('AzToken123');
+    await expect(save).toBeEnabled();
+  });
+
+  test('Webhook modal shows URL/method/headers fields and gates Save on URL', async ({ page }) => {
+    await loginAndGotoSettings(page, 'notifications');
+    const modal = await openProvider(page, 'Webhook');
+
+    const url = modal.locator('app-input').filter({ hasText: 'URL' });
+    await expect(url).toBeVisible();
+    await expect(modal.locator('app-select').filter({ hasText: 'Method' })).toBeVisible();
+    await expect(modal.locator('app-chip-input').filter({ hasText: 'Headers' })).toBeVisible();
+
+    const save = modal.getByRole('button', { name: 'Save' });
+    await expect(save).toBeDisabled();
+
+    await modal.locator('app-input').first().locator('input').fill('My Webhook'); // Name
+    await expect(save).toBeDisabled();
+    await url.locator('input').fill('https://example.com/hook');
+    await expect(save).toBeEnabled();
+  });
+
+  test('Apprise modal shows the Include Images toggle', async ({ page }) => {
+    await loginAndGotoSettings(page, 'notifications');
+    const modal = await openProvider(page, 'Apprise');
+    await expect(modal.locator('app-toggle').filter({ hasText: 'Include Images' })).toBeVisible();
+  });
+
+  test('Gotify modal hides the Include Images toggle', async ({ page }) => {
+    await loginAndGotoSettings(page, 'notifications');
+    const modal = await openProvider(page, 'Gotify');
+    await expect(modal.locator('app-toggle').filter({ hasText: 'Enabled' })).toBeVisible();
+    await expect(modal.locator('app-toggle').filter({ hasText: 'Include Images' })).toHaveCount(0);
+  });
+
+  test('Email modal shows SMTP fields and gates Save on Host, From and To', async ({ page }) => {
+    await loginAndGotoSettings(page, 'notifications');
+    const modal = await openProvider(page, 'Email');
+
+    const host = modal.locator('app-input').filter({ hasText: 'Host' });
+    const from = modal.locator('app-input').filter({ hasText: 'From' });
+    await expect(host).toBeVisible();
+    await expect(modal.locator('app-number-input').filter({ hasText: 'Port' })).toBeVisible();
+    await expect(modal.locator('app-select').filter({ hasText: 'Encryption' })).toBeVisible();
+    await expect(modal.locator('app-input').filter({ hasText: 'Username' })).toBeVisible();
+    await expect(modal.locator('app-input').filter({ hasText: 'Password' })).toBeVisible();
+    await expect(from).toBeVisible();
+    await expect(modal.locator('app-chip-input').filter({ hasText: 'To' })).toBeVisible();
+
+    const save = modal.getByRole('button', { name: 'Save' });
+    await expect(save).toBeDisabled();
+
+    await modal.locator('app-input').first().locator('input').fill('My Email'); // Name
+    await host.locator('input').fill('smtp.example.com');
+    await from.locator('input').fill('cleanuparr@example.com');
+    await expect(save).toBeDisabled();
+    await addChip(modal, 'To', 'you@example.com');
     await expect(save).toBeEnabled();
   });
 });

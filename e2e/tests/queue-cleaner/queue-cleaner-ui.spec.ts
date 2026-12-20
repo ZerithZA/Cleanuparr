@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page, type Locator } from '@playwright/test';
 import {
   loginAndGotoSettings,
   toggle,
@@ -11,6 +11,18 @@ import {
 
 // Behavior-parity spec for the Queue Cleaner settings form + stall-rule modal.
 test.describe('Queue Cleaner UI', () => {
+  // Privacy Type's hint contains "applies to", so hasText alone matches both fields.
+  // Excluding the Privacy Type label picks the right one.
+  function appliesToSelect(modal: Locator): Locator {
+    return modal.locator('app-select').filter({ hasText: 'Applies to' }).filter({ hasNotText: 'Privacy Type' });
+  }
+
+  async function selectAppliesTo(modal: Locator, optionText: string): Promise<void> {
+    const el = appliesToSelect(modal);
+    await el.getByRole('combobox').click();
+    await el.getByRole('option', { name: optionText, exact: true }).click();
+  }
+
   async function openStallModal(page: Page) {
     await ensureToggle(toggle(page, 'Enabled'), true);
     await ensureAccordionExpanded(
@@ -34,6 +46,8 @@ test.describe('Queue Cleaner UI', () => {
     await ensureToggle(enabled, true);
     const adv = toggle(page, 'Advanced Scheduling');
     await expect(adv).toBeVisible();
+
+    await ensureToggle(adv, false);
     await expect(page.locator('app-select').filter({ hasText: 'Schedule Unit' })).toBeVisible();
 
     await ensureToggle(adv, true);
@@ -108,6 +122,197 @@ test.describe('Queue Cleaner UI', () => {
     await expect(modal).toBeHidden();
   });
 
+  test('a stall rule created in the UI is persisted and survives a reload', async ({ page }) => {
+    const name = `ui-stall-${Date.now()}`;
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    const modal = await openStallModal(page);
+
+    await modal.locator('app-input').filter({ hasText: 'Name' }).locator('input').fill(name);
+    await modal.locator('app-number-input').filter({ hasText: 'Max Strikes' }).locator('input').fill('12');
+    await modal.locator('app-number-input').filter({ hasText: 'Min Completion' }).locator('input').fill('0');
+    await modal.locator('app-number-input').filter({ hasText: 'Max Completion' }).locator('input').fill('90');
+
+    // Create writes through its own endpoint, not the page's Save Settings button.
+    const created = page.waitForResponse(
+      (r) => r.url().endsWith('/api/queue-rules/stall') && r.request().method() === 'POST',
+    );
+    await modal.getByRole('button', { name: 'Create' }).click();
+    expect((await created).status()).toBeLessThan(300);
+    await expect(modal).toBeHidden();
+
+    const card = page.locator('.rule-card').filter({ hasText: name });
+    await expect(card).toBeVisible();
+
+    await page.reload();
+    // Enabled gates the rule sections and was never saved, so re-arm it client-side.
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    await ensureAccordionExpanded(
+      page,
+      'Stalled Download Rules',
+      page.getByRole('button', { name: 'Add Stall Rule' }),
+    );
+    await expect(card).toBeVisible();
+
+    await card.getByRole('button', { name: 'Delete rule' }).click();
+    const confirmDialog = page.getByRole('alertdialog', { name: 'Delete Stall Rule' });
+    await confirmDialog.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(card).toHaveCount(0);
+  });
+
+  test('a slow rule created in the UI is persisted and survives a reload', async ({ page }) => {
+    const name = `ui-slow-${Date.now()}`;
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    const modal = await openSlowModal(page);
+
+    await modal.locator('app-input').filter({ hasText: 'Name' }).locator('input').fill(name);
+    await modal.locator('app-number-input').filter({ hasText: 'Max Strikes' }).locator('input').fill('9');
+    await modal.locator('app-number-input').filter({ hasText: 'Min Completion' }).locator('input').fill('0');
+    await modal.locator('app-number-input').filter({ hasText: 'Max Completion' }).locator('input').fill('100');
+    await modal.locator('app-size-input').filter({ hasText: 'Minimum Speed' }).locator('input').first().fill('50');
+
+    const created = page.waitForResponse(
+      (r) => r.url().endsWith('/api/queue-rules/slow') && r.request().method() === 'POST',
+    );
+    await modal.getByRole('button', { name: 'Create' }).click();
+    expect((await created).status()).toBeLessThan(300);
+    await expect(modal).toBeHidden();
+
+    const card = page.locator('.rule-card').filter({ hasText: name });
+    await expect(card).toBeVisible();
+
+    await page.reload();
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    await ensureAccordionExpanded(
+      page,
+      'Slow Download Rules',
+      page.getByRole('button', { name: 'Add Slow Rule' }),
+    );
+    await expect(card).toBeVisible();
+
+    await card.getByRole('button', { name: 'Delete rule' }).click();
+    await page.getByRole('alertdialog', { name: 'Delete Slow Rule' })
+      .getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(card).toHaveCount(0);
+  });
+
+  test('editing a stall rule loads its values and persists the change', async ({ page }) => {
+    const name = `ui-edit-${Date.now()}`;
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    const modal = await openStallModal(page);
+
+    await modal.locator('app-input').filter({ hasText: 'Name' }).locator('input').fill(name);
+    await modal.locator('app-number-input').filter({ hasText: 'Max Strikes' }).locator('input').fill('7');
+    await modal.getByRole('button', { name: 'Create' }).click();
+    await expect(modal).toBeHidden();
+
+    const card = page.locator('.rule-card').filter({ hasText: name });
+    await card.getByRole('button', { name: 'Edit rule' }).click();
+
+    // The modal reads the values back from the rule the list endpoint served.
+    const editModal = page.getByRole('dialog', { name: 'Edit Stall Rule' });
+    await expect(editModal.locator('app-input').filter({ hasText: 'Name' }).locator('input')).toHaveValue(name);
+    await expect(editModal.locator('app-number-input').filter({ hasText: 'Max Strikes' }).locator('input')).toHaveValue('7');
+
+    await editModal.locator('app-number-input').filter({ hasText: 'Max Strikes' }).locator('input').fill('11');
+    const updated = page.waitForResponse(
+      (r) => r.url().includes('/api/queue-rules/stall/') && r.request().method() === 'PUT',
+    );
+    await editModal.getByRole('button', { name: 'Update' }).click();
+    expect((await updated).status()).toBeLessThan(300);
+    await expect(editModal).toBeHidden();
+
+    await page.reload();
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    await ensureAccordionExpanded(
+      page,
+      'Stalled Download Rules',
+      page.getByRole('button', { name: 'Add Stall Rule' }),
+    );
+    await expect(card).toContainText('Max Strikes: 11');
+
+    await card.getByRole('button', { name: 'Delete rule' }).click();
+    await page.getByRole('alertdialog', { name: 'Delete Stall Rule' })
+      .getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(card).toHaveCount(0);
+  });
+
+  test('stall modal: Applies to persists after save and reload', async ({ page }) => {
+    const name = `ui-content-type-stall-${Date.now()}`;
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    const modal = await openStallModal(page);
+
+    await modal.locator('app-input').filter({ hasText: 'Name' }).locator('input').fill(name);
+    await selectAppliesTo(modal, 'New');
+
+    const created = page.waitForResponse(
+      (r) => r.url().endsWith('/api/queue-rules/stall') && r.request().method() === 'POST',
+    );
+    await modal.getByRole('button', { name: 'Create' }).click();
+    expect((await created).status()).toBeLessThan(300);
+    await expect(modal).toBeHidden();
+
+    const card = page.locator('.rule-card').filter({ hasText: name });
+    await expect(card).toBeVisible();
+
+    await page.reload();
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    await ensureAccordionExpanded(
+      page,
+      'Stalled Download Rules',
+      page.getByRole('button', { name: 'Add Stall Rule' }),
+    );
+    await expect(card).toBeVisible();
+
+    await card.getByRole('button', { name: 'Edit rule' }).click();
+    const editModal = page.getByRole('dialog', { name: 'Edit Stall Rule' });
+    await expect(appliesToSelect(editModal).getByRole('combobox')).toHaveText('New');
+
+    await editModal.getByRole('button', { name: 'Cancel' }).click();
+    await card.getByRole('button', { name: 'Delete rule' }).click();
+    await page.getByRole('alertdialog', { name: 'Delete Stall Rule' })
+      .getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(card).toHaveCount(0);
+  });
+
+  test('slow modal: Applies to persists after save and reload', async ({ page }) => {
+    const name = `ui-content-type-slow-${Date.now()}`;
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    const modal = await openSlowModal(page);
+
+    await modal.locator('app-input').filter({ hasText: 'Name' }).locator('input').fill(name);
+    await modal.locator('app-size-input').filter({ hasText: 'Minimum Speed' }).locator('input').first().fill('50');
+    await selectAppliesTo(modal, 'Upgrade');
+
+    const created = page.waitForResponse(
+      (r) => r.url().endsWith('/api/queue-rules/slow') && r.request().method() === 'POST',
+    );
+    await modal.getByRole('button', { name: 'Create' }).click();
+    expect((await created).status()).toBeLessThan(300);
+    await expect(modal).toBeHidden();
+
+    const card = page.locator('.rule-card').filter({ hasText: name });
+    await expect(card).toBeVisible();
+
+    await page.reload();
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    await ensureAccordionExpanded(
+      page,
+      'Slow Download Rules',
+      page.getByRole('button', { name: 'Add Slow Rule' }),
+    );
+    await expect(card).toBeVisible();
+
+    await card.getByRole('button', { name: 'Edit rule' }).click();
+    const editModal = page.getByRole('dialog', { name: 'Edit Slow Rule' });
+    await expect(appliesToSelect(editModal).getByRole('combobox')).toHaveText('Upgrade');
+
+    await editModal.getByRole('button', { name: 'Cancel' }).click();
+    await card.getByRole('button', { name: 'Delete rule' }).click();
+    await page.getByRole('alertdialog', { name: 'Delete Slow Rule' })
+      .getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(card).toHaveCount(0);
+  });
+
   test('unsaved-changes guard fires when dirty and clears after revert', async ({ page }) => {
     await loginAndGotoSettings(page, 'queue-cleaner');
     const enabled = toggle(page, 'Enabled');
@@ -116,5 +321,18 @@ test.describe('Queue Cleaner UI', () => {
     await expectGuardOnLeave(page);
     await enabled.click();
     await expectNoGuardOnLeave(page);
+  });
+
+  test('Usenet toggle is always checked and cannot be toggled off', async ({ page }) => {
+    await loginAndGotoSettings(page, 'queue-cleaner');
+    await ensureToggle(toggle(page, 'Enabled'), true);
+    const usenetToggle = toggle(page, 'Remove failed SABnzbd downloads');
+    await ensureAccordionExpanded(page, 'Usenet', usenetToggle);
+
+    await expect(usenetToggle).toHaveAttribute('aria-checked', 'true');
+    await expect(usenetToggle).toBeDisabled();
+
+    await usenetToggle.click({ force: true });
+    await expect(usenetToggle).toHaveAttribute('aria-checked', 'true');
   });
 });

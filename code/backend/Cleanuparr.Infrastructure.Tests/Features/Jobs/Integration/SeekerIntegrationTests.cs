@@ -2,9 +2,10 @@ using Cleanuparr.Domain.Entities.Arr;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
+using Cleanuparr.Infrastructure.Features.Seeker;
 using Cleanuparr.Infrastructure.Tests.Features.Jobs.TestHelpers;
 using Cleanuparr.Persistence.Models.State;
-using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -32,22 +33,32 @@ public class SeekerIntegrationTests : IDisposable
 
     private SeekerJob CreateSut()
     {
-        var environment = Substitute.For<IHostingEnvironment>();
+        var environment = Substitute.For<IHostEnvironment>();
         environment.EnvironmentName.Returns("Development");
 
         return new SeekerJob(
             Substitute.For<ILogger<SeekerJob>>(),
             _fixture.DataContext,
             _fixture.EventsContext,
-            Substitute.For<IRadarrClient>(),
-            Substitute.For<ISonarrClient>(),
             _fixture.ArrClientFactory,
-            _fixture.ArrQueueIterator,
+            _fixture.ArrQueueReader,
             _fixture.EventPublisher,
             _fixture.DryRunInterceptor,
             environment,
             _fixture.TimeProvider,
-            _fixture.HubContext);
+            _fixture.StatusNotifier,
+            new SeekerCycleLock(),
+            new SeekerUnitEvaluator(
+                Substitute.For<ILogger<SeekerUnitEvaluator>>(),
+                _fixture.EventsContext,
+                Substitute.For<IRadarrClient>(),
+                Substitute.For<ISonarrClient>(),
+                Substitute.For<ILidarrClient>(),
+                Substitute.For<IChaptarrClient>(),
+                Substitute.For<ISportarrClient>(),
+                Substitute.For<IWhisparrV2Client>(),
+                Substitute.For<IWhisparrV3Client>(),
+                _fixture.TimeProvider));
     }
 
     [Fact]
@@ -158,7 +169,7 @@ public class SeekerIntegrationTests : IDisposable
     }
 
     [Fact]
-    public async Task DryRun_TriggersSearch_ButDoesNotDequeue()
+    public async Task DryRun_TriggersSearch_AndDequeuesDryRunItem()
     {
         // Arrange
         _fixture.DryRunInterceptor.IsDryRunEnabled().Returns(true);
@@ -170,6 +181,7 @@ public class SeekerIntegrationTests : IDisposable
             ArrInstanceId = instance.Id,
             ItemId = 55,
             Title = "DryRun.Movie.2024",
+            IsDryRun = true,
         });
         await _fixture.DataContext.SaveChangesAsync();
         await _fixture.EventsContext.SaveChangesAsync();
@@ -205,9 +217,9 @@ public class SeekerIntegrationTests : IDisposable
         searchEvent.SearchReason.ShouldBe(SeekerSearchReason.Replacement);
         searchEvent.GrabbedItems.ShouldBeEmpty();
 
-        // Assert: Item remains in queue (dry run doesn't dequeue)
+        // Assert: Dry run item was dequeued
         var remainingItems = await _fixture.EventsContext.SearchQueue.CountAsync();
-        remainingItems.ShouldBe(1);
+        remainingItems.ShouldBe(0);
 
         // Assert: No command tracker saved (dry run)
         var trackers = await _fixture.EventsContext.SeekerCommandTrackers.ToListAsync();

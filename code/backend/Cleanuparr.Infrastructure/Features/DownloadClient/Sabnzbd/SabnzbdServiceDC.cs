@@ -1,7 +1,5 @@
 using Cleanuparr.Domain.Entities;
-using Cleanuparr.Domain.Entities.Sabnzbd.Response;
-using Cleanuparr.Infrastructure.Features.Context;
-using Cleanuparr.Persistence.Models.Configuration.DownloadCleaner;
+using Cleanuparr.Domain.Entities.Sabnzbd;
 using Microsoft.Extensions.Logging;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
@@ -9,147 +7,226 @@ namespace Cleanuparr.Infrastructure.Features.DownloadClient.Sabnzbd;
 public partial class SabnzbdService
 {
     /// <inheritdoc/>
-    /// <remarks>
-    /// Usenet downloads are never seeded, so there is nothing for the seeding-rules cleanup to
-    /// evaluate here. An empty list is a safe no-op: <see cref="DownloadService.CleanDownloadsAsync"/>
-    /// returns immediately when given no downloads.
-    /// </remarks>
-    public override Task<List<ITorrentItemWrapper>> GetSeedingDownloads() =>
-        Task.FromResult(new List<ITorrentItemWrapper>());
-
-    /// <inheritdoc/>
-    public override async Task<List<ITorrentItemWrapper>> GetAllTorrentsLite()
+    public async Task<List<IDownloadItem>> GetAllDownloadsLite()
     {
-        SabnzbdQueue queue = await _client.GetQueueAsync();
-        SabnzbdHistory history = await _client.GetHistoryAsync();
+        SabnzbdQueueData? queue = await _client.GetQueueAsync();
+        SabnzbdHistoryData? history = await _client.GetHistoryAsync();
 
-        List<ITorrentItemWrapper> result = new(queue.Slots.Count + history.Slots.Count);
-
-        result.AddRange(queue.Slots
-            .Where(x => !string.IsNullOrEmpty(x.NzoId))
-            .Select(ITorrentItemWrapper (slot) => new SabnzbdItemWrapper(slot)));
-
-        result.AddRange(history.Slots
-            .Where(x => !string.IsNullOrEmpty(x.NzoId))
-            .Select(ITorrentItemWrapper (slot) => new SabnzbdItemWrapper(slot)));
-
-        return result;
-    }
-
-    /// <inheritdoc/>
-    public override Task<IReadOnlyList<string>> GetClaimedPathsAsync(IReadOnlyList<ITorrentItemWrapper> torrents) =>
-        BuildClaimedPathsAsync(torrents, _ => Task.FromResult<IReadOnlyCollection<string>>([]));
-
-    /// <inheritdoc/>
-    public override List<ITorrentItemWrapper>? FilterDownloadsToBeCleanedAsync(List<ITorrentItemWrapper>? downloads, List<ISeedingRule> seedingRules) =>
-        downloads
-            ?.Where(x => !string.IsNullOrEmpty(x.Hash))
-            .Where(x => seedingRules.Any(rule => rule.Categories.Any(cat => cat.Equals(x.Category, StringComparison.OrdinalIgnoreCase))))
-            .ToList();
-
-    /// <inheritdoc/>
-    public override List<ITorrentItemWrapper>? FilterDownloadsToChangeCategoryAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig) =>
-        downloads
-            ?.Where(x => !string.IsNullOrEmpty(x.Hash))
-            .Where(x => unlinkedConfig.Categories.Any(cat => cat.Equals(x.Category, StringComparison.InvariantCultureIgnoreCase)))
-            .ToList();
-
-    /// <inheritdoc/>
-    public override async Task DeleteDownload(ITorrentItemWrapper torrent, bool deleteSourceFiles)
-    {
-        bool fromHistory = torrent is SabnzbdItemWrapper { IsHistoryItem: true };
-        await _client.DeleteAsync(torrent.Hash, deleteSourceFiles, fromHistory);
-    }
-
-    /// <inheritdoc/>
-    /// <remarks>
-    /// SABnzbd has no dedicated "create category" API call — categories are defined in the
-    /// server's own config. <see cref="SabnzbdClient.CreateCategoryAsync"/> adds the category to
-    /// that config via <c>set_config</c>; if the SABnzbd instance rejects it (e.g. an older
-    /// version), the failure is logged rather than surfaced, matching the no-op fallback
-    /// described in the task scope.
-    /// </remarks>
-    public override async Task CreateCategoryAsync(string name)
-    {
-        _logger.LogDebug("Creating category {name}", name);
-
-        try
+        if (queue is null || history is null)
         {
-            await _dryRunInterceptor.InterceptAsync(() => _client.CreateCategoryAsync(name));
+            throw new InvalidOperationException("SABnzbd returned no queue/history");
         }
-        catch (Exception ex)
+
+        List<IDownloadItem> items = [];
+
+        foreach (SabnzbdQueueSlot slot in queue.Slots)
         {
-            _logger.LogWarning(ex, "Failed to create category {name} on SABnzbd client {clientId}; continuing", name, _downloadClientConfig.Id);
+            if (string.IsNullOrEmpty(slot.NzoId))
+            {
+                continue;
+            }
+
+            items.Add(new SabnzbdItemWrapper(slot));
         }
+
+        foreach (SabnzbdHistorySlot slot in history.Slots)
+        {
+            if (string.IsNullOrEmpty(slot.NzoId))
+            {
+                continue;
+            }
+
+            items.Add(new SabnzbdItemWrapper(slot));
+        }
+
+        ThrowIfTorrentListCollapsed(queue.Slots.Count + history.Slots.Count, items.Count);
+
+        return items;
     }
 
+    /// <summary>
+    /// Claims each history job's storage path, SABnzbd's own <c>download_dir</c> and <c>complete_dir</c>, plus,
+    /// while the client is busy (queued or post-processing), every top-level entry under <c>download_dir</c>.
+    /// </summary>
     /// <inheritdoc/>
-    public override async Task ChangeCategoryForNoHardLinksAsync(List<ITorrentItemWrapper>? downloads, UnlinkedConfig unlinkedConfig)
+    public async Task<IReadOnlyList<string>> GetClientClaimedPathsAsync(IReadOnlyList<IDownloadItem> downloads)
     {
-        if (downloads?.Count is null or 0)
+        HashSet<string> claimed = new(BuildHistoryClaims(downloads), StringComparer.OrdinalIgnoreCase);
+
+        bool clientIsBusy = downloads.Any(t => t is SabnzbdItemWrapper { IsInHistory: false } or SabnzbdItemWrapper { Status: not ("Completed" or "Failed") });
+
+        foreach (string claim in await ClaimConfiguredDirectoriesAsync())
+        {
+            claimed.Add(claim);
+        }
+
+        if (clientIsBusy)
+        {
+            foreach (string claim in await BuildIncompleteClaimsAsync())
+            {
+                claimed.Add(claim);
+            }
+        }
+
+        return claimed.ToList();
+    }
+
+    /// <summary>
+    /// Claims a history job's <c>storage</c> path. The scanner keeps every folder above a claim.
+    /// </summary>
+    private IEnumerable<string> BuildHistoryClaims(IReadOnlyList<IDownloadItem> downloads)
+    {
+        return downloads
+            .Where(x => !string.IsNullOrEmpty(x.SavePath))
+            .Select(x => RemapAndTrim(x.SavePath));
+    }
+
+    /// <summary>
+    /// Claims <c>download_dir</c> and <c>complete_dir</c> when each resolves to an existing folder, and skips one that doesn't.
+    /// For a busy client, <see cref="BuildIncompleteClaimsAsync"/> throws on an unresolvable <c>download_dir</c> instead.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> ClaimConfiguredDirectoriesAsync()
+    {
+        List<string> claims = [];
+
+        foreach (Func<Task<string?>> getDirAsync in new Func<Task<string?>>[] { _client.GetDownloadDirAsync, _client.GetCompleteDirAsync })
+        {
+            string? dir = await TryResolveExistingDirAsync(getDirAsync);
+            if (dir is not null)
+            {
+                claims.Add(dir);
+            }
+        }
+
+        return claims;
+    }
+
+    private async Task<string?> TryResolveExistingDirAsync(Func<Task<string?>> getDirAsync)
+    {
+        string? dir = await getDirAsync();
+
+        if (string.IsNullOrEmpty(dir))
+        {
+            return null;
+        }
+
+        string remapped = RemapAndTrim(dir);
+        return Path.IsPathRooted(remapped) && Directory.Exists(remapped) ? remapped : null;
+    }
+
+    /// <summary>
+    /// SAB sanitizes job names for incomplete folders and appends ".1"/".2" on a clash, so download_dir plus the job name can miss the real folder.
+    /// Claiming every entry while the client is busy (queued or post-processing) protects active downloads instead; an idle client claims none of them, so leftovers stay cleanable.
+    /// A busy client that can't resolve a usable download_dir throws instead, since silently claiming nothing would let the orphan scan move an in-progress job.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> BuildIncompleteClaimsAsync()
+    {
+        string? downloadDir = await _client.GetDownloadDirAsync();
+
+        if (string.IsNullOrEmpty(downloadDir))
+        {
+            throw new InvalidOperationException("SABnzbd download_dir is empty, skipping orphan scan while jobs are active");
+        }
+
+        string remappedDir = RemapAndTrim(downloadDir);
+
+        if (!Path.IsPathRooted(remappedDir))
+        {
+            throw new InvalidOperationException($"SABnzbd download_dir '{downloadDir}' is relative, skipping orphan scan while jobs are active");
+        }
+
+        if (!Directory.Exists(remappedDir))
+        {
+            throw new InvalidOperationException($"SABnzbd download_dir '{remappedDir}' does not exist, skipping orphan scan while jobs are active");
+        }
+
+        return Directory.EnumerateFileSystemEntries(remappedDir).ToList();
+    }
+
+    /// <summary>
+    /// History delete always archives off (<c>archive=0</c> on the client call), so the job disappears for good.
+    /// SABnzbd's own <c>del_files</c> only deletes a <b>Failed</b> job's files; for a Completed job we delete the
+    /// storage folder ourselves, the same way Sonarr does for its own usenet clients.
+    /// </summary>
+    /// <inheritdoc/>
+    public override async Task DeleteDownload(IDownloadItem item, bool deleteSourceFiles)
+    {
+        SabnzbdItemWrapper sabnzbdItem = (SabnzbdItemWrapper)item;
+
+        if (!sabnzbdItem.IsInHistory)
+        {
+            await _client.DeleteFromQueueAsync(item.DownloadId, deleteSourceFiles);
+            return;
+        }
+
+        if (deleteSourceFiles && sabnzbdItem.Status == "Completed")
+        {
+            await DeleteCompletedJobFilesAsync(sabnzbdItem);
+        }
+
+        await _client.DeleteFromHistoryAsync(item.DownloadId, deleteSourceFiles);
+    }
+
+    /// <summary>
+    /// Deletes a completed job's files before <see cref="DeleteDownload"/> clears it from history, so a failed
+    /// delete leaves the history entry in place for the next run to retry.
+    /// </summary>
+    private async Task DeleteCompletedJobFilesAsync(SabnzbdItemWrapper sabnzbdItem)
+    {
+        if (string.IsNullOrEmpty(sabnzbdItem.SavePath))
+        {
+            _logger.LogDebug("skip disk delete | no storage path | {Name}", sabnzbdItem.Name);
+            return;
+        }
+
+        string storagePath = RemapAndTrim(sabnzbdItem.SavePath);
+        bool isSingleFileJob = File.Exists(storagePath);
+
+        await _dryRunInterceptor.InterceptAsync(() =>
+        {
+            if (!TryDeleteFiles(storagePath, failOnNotFound: false))
+            {
+                throw new IOException($"failed to delete SABnzbd job files | {sabnzbdItem.Name}");
+            }
+
+            if (isSingleFileJob)
+            {
+                TryDeleteEmptyJobFolder(Path.GetDirectoryName(storagePath), sabnzbdItem.Name);
+            }
+
+            return Task.CompletedTask;
+        });
+    }
+
+    /// <summary>
+    /// Removes a single-file job's folder once it is empty.
+    /// Only a folder named after the job qualifies, so complete_dir and category folders stay.
+    /// The ".1"/".2" suffix SAB adds on a clash still matches.
+    /// </summary>
+    private void TryDeleteEmptyJobFolder(string? folder, string jobName)
+    {
+        if (string.IsNullOrEmpty(folder) || string.IsNullOrEmpty(jobName))
         {
             return;
         }
 
-        foreach (ITorrentItemWrapper torrent in downloads)
+        if (!Path.GetFileName(folder).StartsWith(jobName, StringComparison.OrdinalIgnoreCase))
         {
-            if (string.IsNullOrEmpty(torrent.Name) || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.Category))
-            {
-                continue;
-            }
-
-            if (string.IsNullOrEmpty(torrent.SavePath))
-            {
-                _logger.LogDebug("skip | no save path for {name}", torrent.Name);
-                continue;
-            }
-
-            ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-            ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-            SetDownloadClientContext();
-
-            long hardlinkCount = _hardLinkFileService.GetHardLinkCount(torrent.SavePath, unlinkedConfig.IgnoredRootDirs.Count > 0);
-
-            if (hardlinkCount < 0)
-            {
-                _logger.LogError("skip | file does not exist or insufficient permissions | {file}", torrent.SavePath);
-                continue;
-            }
-
-            if (hardlinkCount > 0)
-            {
-                _logger.LogDebug("skip | download has hardlinks | {name}", torrent.Name);
-                continue;
-            }
-
-            await _dryRunInterceptor.InterceptAsync(() => ChangeCategory(torrent.Hash, unlinkedConfig.TargetCategory));
-
-            await _eventPublisher.PublishCategoryChanged(torrent.Category, unlinkedConfig.TargetCategory, false);
-
-            _logger.LogInformation("category changed for {name}", torrent.Name);
-            torrent.Category = unlinkedConfig.TargetCategory;
+            return;
         }
-    }
 
-    /// <inheritdoc/>
-    /// <remarks>SABnzbd has no separate tag/label concept; <paramref name="useTag"/> is ignored and the category is always changed.</remarks>
-    public override async Task ChangeTorrentCategoryAsync(ITorrentItemWrapper torrent, string targetCategory, bool useTag)
-    {
-        ContextProvider.Set(ContextProvider.Keys.ItemName, torrent.Name);
-        ContextProvider.Set(ContextProvider.Keys.Hash, torrent.Hash);
-        SetDownloadClientContext();
+        if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
+        {
+            return;
+        }
 
-        string currentCategory = torrent.Category ?? string.Empty;
-
-        await _dryRunInterceptor.InterceptAsync(() => ChangeCategory(torrent.Hash, targetCategory));
-
-        await _eventPublisher.PublishCategoryChanged(currentCategory, targetCategory, false);
-
-        torrent.Category = targetCategory;
-    }
-
-    protected virtual async Task ChangeCategory(string nzoId, string newCategory)
-    {
-        await _client.ChangeCategoryAsync(nzoId, newCategory);
+        try
+        {
+            Directory.Delete(folder);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Failed to delete empty job folder | {Folder}", folder);
+        }
     }
 }

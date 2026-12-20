@@ -9,12 +9,16 @@ import {
 } from '@ui';
 import { AnimatedCounterComponent } from '@ui/animated-counter/animated-counter.component';
 import { StrikesApi } from '@core/api/strikes.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
-import { PaginationService } from '@core/services/pagination.service';
+import { PaginationService, PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { StickyAwareDirective } from '@core/directives/sticky-aware.directive';
 import { DownloadItemStrikes, StrikeFilter } from '@core/models/strike.models';
 import { PaginatedResult } from '@core/models/pagination.model';
+import { formatStrikeType, strikeTypeSeverity } from '@shared/utils/strike-display.util';
+
+const POLL_INTERVAL_MS = 10_000;
 
 @Component({
   selector: 'app-strikes',
@@ -38,7 +42,6 @@ import { PaginatedResult } from '@core/models/pagination.model';
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class StrikesComponent implements OnInit, OnDestroy {
-  private static readonly PAGE_SIZE_KEY = 'cleanuparr-page-size-strikes';
 
   private readonly strikesApi = inject(StrikesApi);
   private readonly toast = inject(ToastService);
@@ -49,7 +52,9 @@ export class StrikesComponent implements OnInit, OnDestroy {
   readonly expandedId = signal<string | null>(null);
 
   readonly currentPage = signal(1);
-  readonly pageSize = signal(this.pagination.getPageSize(StrikesComponent.PAGE_SIZE_KEY, 50));
+  readonly pageSize = signal(
+    this.pagination.getPageSize(PAGE_SIZE_STORAGE_KEYS.strikes, PaginationService.DEFAULT_PAGE_SIZE),
+  );
   readonly selectedType = signal<unknown>('');
   readonly searchQuery = signal('');
 
@@ -80,23 +85,24 @@ export class StrikesComponent implements OnInit, OnDestroy {
     defaultValue: [] as string[],
   });
 
-  readonly items = computed(() => this.strikesResource.value().items);
-  readonly totalRecords = computed(() => this.strikesResource.value().totalCount);
+  readonly items = computed(() => this.strikesResource.hasValue() ? this.strikesResource.value().items : []);
+  readonly totalRecords = computed(() => this.strikesResource.hasValue() ? this.strikesResource.value().totalCount : 0);
   readonly typeOptions = computed<SelectOption[]>(() => [
     { label: 'All Types', value: '' },
-    ...this.strikeTypesResource.value().map((t) => ({ label: this.formatStrikeType(t), value: t })),
+    ...(this.strikeTypesResource.hasValue() ? this.strikeTypesResource.value() : []).map((t) => ({ label: this.formatStrikeType(t), value: t })),
   ]);
 
   constructor() {
     effect(() => {
-      if (this.strikesResource.error()) {
-        this.toast.error('Failed to load strikes');
+      const err = this.strikesResource.error();
+      if (err) {
+        this.toast.error(`Failed to load strikes: ${err.message}`);
       }
     });
   }
 
   ngOnInit(): void {
-    this.pollTimer = setInterval(() => this.strikesResource.reload(), 10_000);
+    this.pollTimer = setInterval(() => this.strikesResource.reload(), POLL_INTERVAL_MS);
   }
 
   ngOnDestroy(): void {
@@ -114,7 +120,7 @@ export class StrikesComponent implements OnInit, OnDestroy {
   }
 
   readonly onPageSizeChange = this.pagination.createPageSizeHandler(
-    StrikesComponent.PAGE_SIZE_KEY,
+    PAGE_SIZE_STORAGE_KEYS.strikes,
     this.pageSize,
     this.currentPage,
   );
@@ -138,7 +144,7 @@ export class StrikesComponent implements OnInit, OnDestroy {
         this.toast.success(`Strikes deleted for "${item.title}"`);
         this.strikesResource.reload();
       },
-      error: () => this.toast.error('Failed to delete strikes'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 
@@ -147,17 +153,9 @@ export class StrikesComponent implements OnInit, OnDestroy {
   }
 
   // Helpers
-  strikeTypeSeverity(type: string): 'error' | 'warning' | 'info' | 'default' {
-    const t = type.toLowerCase();
-    if (t === 'failedimport') return 'error';
-    if (t === 'stalled') return 'warning';
-    if (t === 'slowspeed' || t === 'slowtime') return 'info';
-    return 'default';
-  }
+  readonly strikeTypeSeverity = strikeTypeSeverity;
 
-  formatStrikeType(type: string): string {
-    return type.replace(/([A-Z])/g, ' $1').trim();
-  }
+  readonly formatStrikeType = formatStrikeType;
 
   formatBytes(bytes: number | null): string {
     if (bytes === null || bytes === undefined) return '-';

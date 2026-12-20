@@ -41,6 +41,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("completed_at");
 
+                    b.Property<string>("ContentKind")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("content_kind");
+
                     b.Property<Guid?>("CycleId")
                         .HasColumnType("TEXT")
                         .HasColumnName("cycle_id");
@@ -105,6 +109,14 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasMaxLength(200)
                         .HasColumnType("TEXT")
                         .HasColumnName("old_category");
+
+                    b.Property<string>("OrphanedDestinationPath")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("orphaned_destination_path");
+
+                    b.Property<string>("OrphanedSourcePath")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("orphaned_source_path");
 
                     b.Property<bool?>("RemoveFromClient")
                         .HasColumnType("INTEGER")
@@ -296,6 +308,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("id");
 
+                    b.Property<string>("AirDateUtc")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("air_date_utc");
+
                     b.Property<Guid>("ArrInstanceId")
                         .HasColumnType("TEXT")
                         .HasColumnName("arr_instance_id");
@@ -329,6 +345,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("item_type");
 
+                    b.Property<string>("LastSearchTime")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("last_search_time");
+
                     b.Property<string>("LastSyncedAt")
                         .IsRequired()
                         .HasColumnType("TEXT")
@@ -342,6 +362,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .IsRequired()
                         .HasColumnType("TEXT")
                         .HasColumnName("quality_profile_name");
+
+                    b.Property<int?>("SeasonNumber")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("season_number");
 
                     b.Property<string>("Title")
                         .IsRequired()
@@ -510,6 +534,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("created_at");
 
+                    b.Property<bool>("IsDryRun")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("is_dry_run");
+
                     b.Property<long>("ItemId")
                         .HasColumnType("INTEGER")
                         .HasColumnName("item_id");
@@ -556,6 +584,10 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("created_at");
 
+                    b.Property<long>("EpisodeId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("episode_id");
+
                     b.Property<Guid>("EventId")
                         .HasColumnType("TEXT")
                         .HasColumnName("event_id");
@@ -587,6 +619,99 @@ namespace Cleanuparr.Persistence.Migrations.Events
                     b.ToTable("seeker_command_trackers", (string)null);
                 });
 
+            modelBuilder.Entity("Cleanuparr.Persistence.Models.State.SeekerCycle", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("id");
+
+                    b.Property<Guid>("ArrInstanceId")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("arr_instance_id");
+
+                    b.Property<string>("CompletedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("completed_at");
+
+                    b.Property<string>("CompletionReason")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("completion_reason");
+
+                    b.Property<int>("EligibleAtStart")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("eligible_at_start");
+
+                    b.Property<int>("EligibleNow")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("eligible_now");
+
+                    b.Property<string>("FunnelCountedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("funnel_counted_at");
+
+                    b.Property<int>("GrabbedUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("grabbed_units");
+
+                    b.Property<bool>("IsDryRun")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("is_dry_run");
+
+                    b.Property<int>("LibraryItems")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("library_items");
+
+                    b.Property<int>("MonitoredItems")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("monitored_items");
+
+                    b.Property<string>("NotifiedAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("notified_at");
+
+                    b.Property<int>("QueuedUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("queued_units");
+
+                    b.Property<int>("RecentlyGrabbedUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("recently_grabbed_units");
+
+                    b.Property<int>("ReleasedItems")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("released_items");
+
+                    b.Property<int>("RemainingUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("remaining_units");
+
+                    b.Property<int>("RestingUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("resting_units");
+
+                    b.Property<int>("SearchedUnits")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("searched_units");
+
+                    b.Property<string>("StartedAt")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("started_at");
+
+                    b.Property<int>("TagFilteredItems")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("tag_filtered_items");
+
+                    b.HasKey("Id")
+                        .HasName("pk_seeker_cycles");
+
+                    b.HasIndex("ArrInstanceId")
+                        .HasDatabaseName("ix_seeker_cycles_arr_instance_id");
+
+                    b.ToTable("seeker_cycles", (string)null);
+                });
+
             modelBuilder.Entity("Cleanuparr.Persistence.Models.State.SeekerHistory", b =>
                 {
                     b.Property<Guid>("Id")
@@ -598,13 +723,30 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .HasColumnType("TEXT")
                         .HasColumnName("arr_instance_id");
 
+                    b.Property<int>("ConsecutiveMisses")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("consecutive_misses");
+
+                    b.Property<string>("ContentKind")
+                        .IsRequired()
+                        .HasColumnType("TEXT")
+                        .HasColumnName("content_kind");
+
                     b.Property<Guid>("CycleId")
                         .HasColumnType("TEXT")
                         .HasColumnName("cycle_id");
 
+                    b.Property<long>("EpisodeId")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("episode_id");
+
                     b.Property<long>("ExternalItemId")
                         .HasColumnType("INTEGER")
                         .HasColumnName("external_item_id");
+
+                    b.Property<int>("Grabs")
+                        .HasColumnType("INTEGER")
+                        .HasColumnName("grabs");
 
                     b.Property<bool>("IsDryRun")
                         .HasColumnType("INTEGER")
@@ -619,6 +761,14 @@ namespace Cleanuparr.Persistence.Migrations.Events
                         .IsRequired()
                         .HasColumnType("TEXT")
                         .HasColumnName("item_type");
+
+                    b.Property<string>("LastMissAt")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("last_miss_at");
+
+                    b.Property<string>("LastOutcome")
+                        .HasColumnType("TEXT")
+                        .HasColumnName("last_outcome");
 
                     b.Property<string>("LastSearchedAt")
                         .IsRequired()
@@ -636,9 +786,9 @@ namespace Cleanuparr.Persistence.Migrations.Events
                     b.HasKey("Id")
                         .HasName("pk_seeker_history");
 
-                    b.HasIndex("ArrInstanceId", "ExternalItemId", "ItemType", "SeasonNumber", "CycleId")
+                    b.HasIndex("ArrInstanceId", "ExternalItemId", "ItemType", "SeasonNumber", "EpisodeId", "IsDryRun")
                         .IsUnique()
-                        .HasDatabaseName("ix_seeker_history_arr_instance_id_external_item_id_item_type_season_number_cycle_id");
+                        .HasDatabaseName("ix_seeker_history_arr_instance_id_external_item_id_item_type_season_number_episode_id_is_dry_run");
 
                     b.ToTable("seeker_history", (string)null);
                 });

@@ -1,6 +1,7 @@
 @use 'responsive' as *;
 @use 'data-toolbar' as *;
 @use 'page-animations' as *;
+@use 'glass' as *;
 
 :host {
   @include page-section-stagger;
@@ -28,7 +29,7 @@
     font-weight: 600;
     color: var(--text-primary);
 
-    &--success { color: var(--color-success); }
+    &--success { color: var(--color-success-text); }
   }
 
   &__label {
@@ -46,20 +47,7 @@
   position: relative;
   overflow: hidden;
 
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb), 0.06), transparent);
-    transform: translateX(-100%);
-    transition: transform var(--duration-normal) var(--ease-default);
-    pointer-events: none;
-    z-index: 0;
-  }
-
-  &:hover::before {
-    transform: translateX(100%);
-  }
+  @include glow-rail;
 
   &:hover {
     background: var(--glass-bg);
@@ -74,8 +62,8 @@
   }
 
   &__icon {
-    color: var(--color-success);
-    font-size: 18px;
+    color: var(--color-success-text);
+    font-size: var(--icon-lg);
     flex-shrink: 0;
   }
 
@@ -83,7 +71,7 @@
     font-weight: 500;
     color: var(--text-primary);
     padding: 0 var(--space-4) var(--space-2);
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 
   &__scores {
@@ -103,12 +91,12 @@
     }
 
     &--new {
-      color: var(--color-success);
+      color: var(--color-success-text);
     }
   }
 
   &__arrow {
-    font-size: 14px;
+    font-size: var(--icon-sm);
     color: var(--text-tertiary);
   }
 
@@ -160,55 +148,4 @@
 }
 
 // Table cell content
-.cell-title {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-
-  &__text {
-    font-weight: 500;
-    color: var(--text-primary);
-    overflow-wrap: anywhere;
-    word-break: normal;
-  }
-}
-
-.score-value {
-  font-family: var(--font-mono);
-  font-weight: 600;
-
-  &--new { color: var(--color-success); }
-  &--old { color: var(--text-tertiary); }
-}
-
-.score-delta {
-  font-family: var(--font-mono);
-  font-weight: 600;
-  color: var(--color-success);
-}
-
 // Expanded detail
-.upgrade-detail {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
-  gap: var(--space-3);
-
-  &__item {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-
-  &__label {
-    font-size: var(--font-size-xs);
-    color: var(--text-tertiary);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  &__value {
-    font-size: var(--font-size-sm);
-    color: var(--text-primary);
-  }
-}

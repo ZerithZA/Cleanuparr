@@ -80,12 +80,27 @@ services:
       retries: 30
       start_period: 10s
 
+  # Fake SMTP server with an HTTP API to read the delivered mail.
+  mailpit:
+    image: axllent/mailpit:v1.31.5
+    network_mode: host
+    environment:
+      MP_SMTP_BIND_ADDR: "0.0.0.0:9325"
+      MP_UI_BIND_ADDR: "0.0.0.0:9326"
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
+
   app:
+    # CI loads a prebuilt image under this name so no leg has to build one.
+    image: ${APP_IMAGE:-cleanuparr-e2e-app}
     build:
       context: ../code
-      args:
-        PACKAGES_USERNAME: ${PACKAGES_USERNAME}
-        PACKAGES_PAT: ${PACKAGES_PAT}
     network_mode: host
     depends_on:
       keycloak:
@@ -98,11 +113,15 @@ services:
         condition: service_started
       wiremock-blocklist:
         condition: service_started
+      mailpit:
+        condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
     environment:
       PORT: "5000"
       HTTP_PORTS: "5000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
     # Ephemeral /config — wiped on every container restart. The e2e harness
     # restarts the app container between spec folders for a clean baseline.
     tmpfs:
@@ -127,12 +146,31 @@ services:
     network_mode: host
     restart: unless-stopped
 
+  # Basic (/basic/) and Digest (/digest/) auth proxy in front of wiremock-dlc.
+  # Creds: proxyuser / proxypass.
+  download-client-auth-proxy:
+    image: httpd:alpine
+    network_mode: host
+    volumes:
+      - ./download-client-auth-proxy/httpd.conf:/usr/local/apache2/conf/httpd.conf:ro
+      - ./download-client-auth-proxy/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    depends_on:
+      wiremock-dlc:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- --header='Authorization: Basic cHJveHl1c2VyOnByb3h5cGFzcw==' http://127.0.0.1:8099/basic/__admin/health > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
   qbittorrent:
     image: lscr.io/linuxserver/qbittorrent:5.2.3
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
       WEBUI_PORT: "8090"
       TORRENTING_PORT: "6881"
@@ -143,15 +181,15 @@ services:
       test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8090/api/v2/app/version > /dev/null 2>&1 || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 30s
 
   transmission:
     image: lscr.io/linuxserver/transmission:4.0.6
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
       USER: "transmission"
       PASS: "transmission"
@@ -163,15 +201,15 @@ services:
       test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:9091/transmission/rpc || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 30s
 
   deluge:
     image: lscr.io/linuxserver/deluge:2.1.1
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
       DELUGE_LOGLEVEL: "info"
     volumes:
@@ -181,7 +219,7 @@ services:
       test: ["CMD-SHELL", "wget -q -O- http://127.0.0.1:8112 > /dev/null 2>&1 || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 30s
 
   utorrent:
@@ -205,10 +243,10 @@ services:
       test: ["CMD-SHELL", "curl -s -o /dev/null http://localhost:8080/gui/ || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 30s
 
-  # Real Sonarr and Radarr, restored from e2e/arr-seed by setup-test-data.sh.
+  # Real Sonarr, Radarr, Whisparr v3, Whisparr v2 and Lidarr, restored from e2e/arr-seed by setup-test-data.sh.
   # Every run starts with the same library, API key, indexer and download client.
   # Regenerate the seed with `make seed-arr`.
   # The tags are pinned: a seed database is only valid for the version that wrote it.
@@ -216,34 +254,132 @@ services:
     image: lscr.io/linuxserver/sonarr:4.0.19
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
     volumes:
       - ./test-data/sonarr-config:/config
       - ./test-data/sonarr-tv:/tv
+      - ./test-data/downloads/qbittorrent:/downloads
     healthcheck:
       test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:8989/ping || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 30s
 
   radarr:
     image: lscr.io/linuxserver/radarr:6.3.0
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
     volumes:
       - ./test-data/radarr-config:/config
       - ./test-data/radarr-movies:/movies
+      - ./test-data/downloads/qbittorrent:/downloads
     healthcheck:
       test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:7878/ping || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
+      start_period: 30s
+
+  # Listens on 6970 from the seeded config.xml, since the tracker holds 6969.
+  whisparr:
+    image: ghcr.io/hotio/whisparr:v3-3.1.0.2116
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/whisparr-config:/config
+      - ./test-data/whisparr-movies:/movies
+      - ./test-data/downloads/qbittorrent:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:6970/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  # Whisparr v2 is Sonarr shaped: sites are series, scenes are episodes.
+  # Listens on 6971 from the seeded config.xml, since the tracker holds 6969 and v3 holds 6970.
+  # The tag names the commit of v2.2.0.
+  whisparr2:
+    image: ghcr.io/hotio/whisparr:v2-8585687
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/whisparr2-config:/config
+      - ./test-data/whisparr2-scenes:/scenes
+      - ./test-data/downloads/qbittorrent:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:6971/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  lidarr:
+    image: lscr.io/linuxserver/lidarr:3.1.6
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/lidarr-config:/config
+      - ./test-data/lidarr-music:/music
+      - ./test-data/downloads/qbittorrent:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:8686/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  # Chaptarr is a Readarr fork. The seed database is only valid for this version.
+  chaptarr:
+    image: chaptarr/chaptarr:0.9.965
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/chaptarr-config:/config
+      - ./test-data/chaptarr-books:/books
+      - ./test-data/downloads/qbittorrent:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8789/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  # The seed database is only valid for this version.
+  sportarr:
+    image: sportarr/sportarr:4.1.10.1120
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/sportarr-config:/config
+      - ./test-data/sportarr-events:/events
+      - ./test-data/downloads/qbittorrent:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:1867/ping || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
       start_period: 30s
 
   # Real LazyLibrarian, restored from e2e/lazylibrarian-seed by setup-test-data.sh.
@@ -254,8 +390,8 @@ services:
     image: lscr.io/linuxserver/lazylibrarian:276d79c1-ls333
     network_mode: host
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
     volumes:
       - ./test-data/lazylibrarian-config:/config
@@ -265,7 +401,42 @@ services:
       test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost:5299/ || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
+      start_period: 30s
+
+  # Fake NNTP news server (SABnzbd's own tests/sabnews.py). Serves articles from
+  # files under test-data/sabnews-articles and also generates NZBs for them.
+  sabnews:
+    build:
+      context: ./sabnews
+    network_mode: host
+    volumes:
+      - ./test-data/sabnews-articles:/data
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import socket; socket.create_connection(('127.0.0.1', 8888), 2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  sabnzbd:
+    image: lscr.io/linuxserver/sabnzbd:5.1.3-ls275
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+    volumes:
+      - ./test-data/sabnzbd-config:/config
+      - ./test-data/downloads/sabnzbd:/downloads
+    depends_on:
+      sabnews:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O- 'http://127.0.0.1:8070/api?mode=version' > /dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
       start_period: 30s
 
   rutorrent:
@@ -273,8 +444,8 @@ services:
     ports:
       - "8088:80"
     environment:
-      PUID: "1000"
-      PGID: "1000"
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
       TZ: "UTC"
     volumes:
       - ./test-data/rutorrent-config:/config
@@ -283,5 +454,25 @@ services:
       test: ["CMD-SHELL", "curl -fs -o /dev/null http://localhost || exit 1"]
       interval: 5s
       timeout: 3s
-      retries: 60
+      retries: 12
       start_period: 60s
+
+  # The entrypoint runs sed -i on amule.conf, which fails on a single-file bind mount.
+  amule:
+    image: ngosang/amule:3.2.0-1
+    network_mode: host
+    environment:
+      PUID: "${E2E_PUID:-1000}"
+      PGID: "${E2E_PGID:-1000}"
+      TZ: "UTC"
+      WEBUI_PWD: "adminadmin"
+      GUI_PWD: "adminadmin"
+    volumes:
+      - ./test-data/amule-config:/home/amule/.aMule
+      - ./test-data/downloads/amule:/downloads
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:4711/api/v1/health | grep -q '\"snapshot_ready\":true' || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s

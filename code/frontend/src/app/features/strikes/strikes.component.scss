@@ -1,6 +1,7 @@
 @use 'responsive' as *;
 @use 'data-toolbar' as *;
 @use 'page-animations' as *;
+@use 'glass' as *;
 
 .page-content {
   @include page-section-stagger;
@@ -37,21 +38,7 @@
   position: relative;
   overflow: hidden;
 
-  // Glow rail
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb), 0.06), transparent);
-    transform: translateX(-100%);
-    transition: transform var(--duration-normal) var(--ease-default);
-    pointer-events: none;
-    z-index: 0;
-  }
-
-  &:hover::before {
-    transform: translateX(100%);
-  }
+  @include glow-rail;
 
   &:hover {
     background: var(--glass-bg);
@@ -71,8 +58,8 @@
   }
 
   &__icon {
-    color: var(--color-warning);
-    font-size: 18px;
+    color: var(--outcome-struck);
+    font-size: var(--icon-lg);
     flex-shrink: 0;
   }
 
@@ -81,7 +68,7 @@
     color: var(--text-primary);
     min-width: 0;
     flex: 1;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 
   &__hash {
@@ -121,17 +108,17 @@
     cursor: pointer;
     padding: var(--space-1);
     border-radius: var(--radius-sm);
-    font-size: 16px;
+    font-size: var(--icon-md);
     flex-shrink: 0;
     transition: color var(--duration-fast) var(--ease-default);
 
     &:hover {
-      color: var(--color-error);
+      color: var(--color-error-text);
     }
   }
 
   &__chevron {
-    font-size: 14px;
+    font-size: var(--icon-sm);
     color: var(--text-tertiary);
     flex-shrink: 0;
     margin-left: auto;
@@ -168,7 +155,7 @@
   &__detail-value {
     font-size: var(--font-size-sm);
     color: var(--text-secondary);
-    word-break: break-word;
+    overflow-wrap: anywhere;
 
     &--mono {
       font-family: var(--font-mono);

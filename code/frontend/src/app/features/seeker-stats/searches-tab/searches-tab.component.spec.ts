@@ -1,22 +1,28 @@
+import { PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { of } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
+import type { Observable } from 'rxjs';
 import { SearchStatsApi, SearchEventsSortBy, SortDirection } from '@core/api/search-stats.api';
 import type { SearchEventsQuery } from '@core/api/search-stats.api';
-import { SeekerSearchType, SeekerSearchReason, SearchCommandStatus } from '@core/models/search-stats.models';
-import type { InstanceSearchStat, SearchEvent, SearchStatsSummary } from '@core/models/search-stats.models';
+import { SeekerSearchType, SeekerSearchReason, SeekerContentKind, SearchCommandStatus } from '@core/models/search-stats.models';
+import type { InstanceFunnel, InstanceSearchStat, SearchEvent, SearchStatsSummary } from '@core/models/search-stats.models';
 import type { PaginatedResult } from '@core/models/pagination.model';
 import { AppHubService } from '@core/realtime/app-hub.service';
+import { ToastService } from '@core/services/toast.service';
+import { ConfirmService } from '@core/services/confirm.service';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { SearchesTabComponent } from './searches-tab.component';
 import { IntersectionObserverStub } from '../../../../testing/intersection-observer.stub';
 
-const PAGE_SIZE_KEY = 'cleanuparr-page-size-seeker-searches';
+const PAGE_SIZE_KEY = PAGE_SIZE_STORAGE_KEYS.seekerSearches;
 
 function instance(partial: Partial<InstanceSearchStat> = {}): InstanceSearchStat {
   return {
     instanceId: 'instance-1',
     instanceName: 'Instance',
     instanceType: 'Sonarr',
+    instanceVersion: 0,
     itemsTracked: 10,
     totalSearchCount: 5,
     lastSearchedAt: '2026-07-30T10:00:00Z',
@@ -25,6 +31,11 @@ function instance(partial: Partial<InstanceSearchStat> = {}): InstanceSearchStat
     cycleItemsSearched: 3,
     cycleItemsTotal: 8,
     cycleStartedAt: '2026-07-29T09:00:00Z',
+    cycleItemsRemaining: 5,
+    cycleCompletedAt: null,
+    lastCycleStartedAt: '2026-07-27T09:00:00Z',
+    lastCycleCompletedAt: '2026-07-28T13:00:00Z',
+    funnel: null,
     ...partial,
   };
 }
@@ -73,6 +84,7 @@ const EVENTS: PaginatedResult<SearchEvent> = {
       grabbedItems: ['Release.One', 'Release.Two'],
       cycleId: 'cycle-aaaaaaaa-1111',
       isDryRun: false,
+      contentKind: SeekerContentKind.Special,
     },
     {
       id: 'event-2',
@@ -87,6 +99,7 @@ const EVENTS: PaginatedResult<SearchEvent> = {
       grabbedItems: null,
       cycleId: null,
       isDryRun: true,
+      contentKind: null,
     },
   ],
   page: 1,
@@ -100,6 +113,12 @@ interface Harness {
   component: SearchesTabComponent;
   queries: SearchEventsQuery[];
   lastQuery: () => SearchEventsQuery;
+  toastError: ReturnType<typeof vi.fn>;
+  toastSuccess: ReturnType<typeof vi.fn>;
+  resetCycle: ReturnType<typeof vi.fn>;
+  getPreview: ReturnType<typeof vi.fn>;
+  summaryCalls: () => number;
+  confirm: ConfirmService;
 }
 
 describe('SearchesTabComponent', () => {
@@ -109,25 +128,45 @@ describe('SearchesTabComponent', () => {
     localStorage.removeItem(PAGE_SIZE_KEY);
   });
 
-  function setup(summary: SearchStatsSummary = SUMMARY): Harness {
+  function setup(options: { summary?: SearchStatsSummary; summaryLoadFails?: boolean; eventsLoadFails?: boolean } = {}): Harness {
     vi.stubGlobal('IntersectionObserver', IntersectionObserverStub);
     const queries: SearchEventsQuery[] = [];
+    const toastErrorSpy = vi.fn();
+    const toastSuccessSpy = vi.fn();
+    const resetCycleSpy = vi.fn(() => of(null));
+    const getPreviewSpy = vi.fn<(instanceId: string) => Observable<null>>(() => of(null));
+    let summaryCalls = 0;
 
     TestBed.configureTestingModule({
       providers: [
         {
           provide: SearchStatsApi,
           useValue: {
-            getSummary: () => of(summary),
+            getSummary: () => {
+              summaryCalls++;
+              if (options.summaryLoadFails) {
+                return throwError(() => new ApiError('summary unavailable'));
+              }
+              return of(options.summary ?? SUMMARY);
+            },
             getEvents: (query: SearchEventsQuery) => {
               queries.push(query);
+              if (options.eventsLoadFails) {
+                return throwError(() => new ApiError('events unavailable'));
+              }
               return of(EVENTS);
             },
+            resetCycle: resetCycleSpy,
+            getPreview: getPreviewSpy,
           },
         },
         {
           provide: AppHubService,
           useValue: { searchStatsVersion: signal(0) },
+        },
+        {
+          provide: ToastService,
+          useValue: { error: toastErrorSpy, success: toastSuccessSpy },
         },
       ],
     });
@@ -140,6 +179,12 @@ describe('SearchesTabComponent', () => {
       component: fixture.componentInstance,
       queries,
       lastQuery: () => queries[queries.length - 1],
+      toastError: toastErrorSpy,
+      toastSuccess: toastSuccessSpy,
+      resetCycle: resetCycleSpy,
+      getPreview: getPreviewSpy,
+      summaryCalls: () => summaryCalls,
+      confirm: TestBed.inject(ConfirmService),
     };
   }
 
@@ -148,6 +193,36 @@ describe('SearchesTabComponent', () => {
       (row as HTMLElement).textContent!.trim(),
     );
   }
+
+  it('opens the preview drawer and requests the preview for the clicked instance', () => {
+    const { fixture, component, getPreview } = setup();
+
+    const buttons = Array.from(
+      fixture.nativeElement.querySelectorAll('.instance-card__actions button'),
+    ) as HTMLButtonElement[];
+    const previewButton = buttons.find((button) => button.textContent!.includes('Preview'))!;
+    previewButton.click();
+    fixture.detectChanges();
+
+    expect(component.previewOpen()).toBe(true);
+    expect(component.previewInstance()?.instanceId).toBe(component.sortedInstanceStats()[0].instanceId);
+    expect(getPreview).toHaveBeenCalledWith(component.sortedInstanceStats()[0].instanceId);
+  });
+
+  it('closes the preview drawer from its close control', () => {
+    const { fixture, component } = setup();
+    const previewButton = (
+      Array.from(fixture.nativeElement.querySelectorAll('.instance-card__actions button')) as HTMLButtonElement[]
+    ).find((button) => button.textContent!.includes('Preview'))!;
+    previewButton.click();
+    fixture.detectChanges();
+    fixture.detectChanges();
+
+    (document.body.querySelector('.drawer__close') as HTMLButtonElement).click();
+    fixture.detectChanges();
+
+    expect(component.previewOpen()).toBe(false);
+  });
 
   it('sorts the instance cards by type then name while leaving the filter options in API order', () => {
     const { component } = setup();
@@ -176,6 +251,7 @@ describe('SearchesTabComponent', () => {
       searchStatus: undefined,
       searchType: undefined,
       searchReason: undefined,
+      contentKind: undefined,
       grabbed: undefined,
     });
   });
@@ -191,22 +267,35 @@ describe('SearchesTabComponent', () => {
     component.toggleStatus(SearchCommandStatus.Completed);
     component.updateDraft('searchType', SeekerSearchType.Replacement);
     component.updateDraft('searchReason', SeekerSearchReason.Missing);
+    component.updateDraft('contentKind', SeekerContentKind.Anime);
     component.updateDraft('grabbed', 'false');
     component.applyFilters();
     fixture.detectChanges();
 
     expect(component.drawerOpen()).toBe(false);
     expect(component.selectedInstanceId()).toBe('radarr-zulu');
-    expect(component.activeFilterCount()).toBe(5);
+    expect(component.activeFilterCount()).toBe(6);
     expect(lastQuery()).toMatchObject({
       instanceId: 'radarr-zulu',
       search: 'show',
       searchStatus: [SearchCommandStatus.Failed],
       searchType: SeekerSearchType.Replacement,
       searchReason: SeekerSearchReason.Missing,
+      contentKind: SeekerContentKind.Anime,
       grabbed: false,
       cycleId: undefined,
     });
+  });
+
+  it('sends the chosen content kind in the events query', () => {
+    const { fixture, component, lastQuery } = setup();
+
+    component.openFilters();
+    component.updateDraft('contentKind', SeekerContentKind.Special);
+    component.applyFilters();
+    fixture.detectChanges();
+
+    expect(lastQuery().contentKind).toBe(SeekerContentKind.Special);
   });
 
   it('resolves the current cycle id only for the selected instance and drops it when the instance is cleared', () => {
@@ -311,6 +400,76 @@ describe('SearchesTabComponent', () => {
     );
   });
 
+  it('shows a content kind badge only for an event that has one', () => {
+    const { fixture } = setup();
+
+    const rows = fixture.nativeElement.querySelectorAll('.list-row');
+    expect((rows[0] as HTMLElement).textContent).toContain('Special');
+    expect((rows[1] as HTMLElement).textContent).not.toContain('Special');
+  });
+
+  it('shows how many items remain in the cycle progress row', () => {
+    const { fixture } = setup();
+
+    const remaining = Array.from(fixture.nativeElement.querySelectorAll('.instance-card__progress-remaining')).map(
+      (el) => (el as HTMLElement).textContent!.trim(),
+    );
+    expect(remaining).toContain('5 left');
+  });
+
+  it('shows the eligibility funnel only for an instance with counted stages', () => {
+    const funnel: InstanceFunnel = {
+      libraryItems: 412,
+      releasedItems: 380,
+      monitoredItems: 350,
+      tagFilteredItems: 340,
+      eligibleUnits: 37,
+      queuedUnits: 3,
+      recentlyGrabbedUnits: 1,
+      restingUnits: 0,
+      searchedUnits: 20,
+      remainingUnits: 13,
+      countedAt: '2026-07-30T10:00:00Z',
+    };
+    const { fixture } = setup({
+      summary: {
+        ...SUMMARY,
+        perInstanceStats: [SONARR_BETA, instance({ instanceId: 'counted', instanceName: 'Counted', instanceType: 'Radarr', funnel })],
+      },
+    });
+
+    const funnels = fixture.nativeElement.querySelectorAll('.instance-card__funnel');
+    expect(funnels.length).toBe(1);
+    const stages = Array.from((funnels[0] as HTMLElement).querySelectorAll('.instance-card__funnel-stage')).map(
+      (el) => (el as HTMLElement).textContent!.trim(),
+    );
+    expect(stages).toEqual([
+      '412 movies', '380 released', '350 monitored', '340 tag filtered', '37 need search',
+      '3 in queue', '1 grabbed', '20 searched', '13 left',
+    ]);
+  });
+
+  it('shows the completed status only for an instance whose cycle has finished', () => {
+    const { fixture } = setup({
+      summary: {
+        ...SUMMARY,
+        perInstanceStats: [SONARR_BETA, instance({ instanceId: 'done', instanceName: 'Done', cycleCompletedAt: '2026-07-31T10:00:00Z' })],
+      },
+    });
+
+    const completeLabels = Array.from(fixture.nativeElement.querySelectorAll('.instance-card__progress-complete'));
+    expect(completeLabels.length).toBe(1);
+    expect((completeLabels[0] as HTMLElement).textContent!.trim()).toBe('Complete, waiting for min cycle time');
+  });
+
+  it('shows the last cycle duration, falling back to an em dash when either timestamp is missing', () => {
+    const { component } = setup();
+
+    expect(component.lastCycleDuration(SONARR_BETA)).toBe('1d 4h');
+    expect(component.lastCycleDuration(instance({ lastCycleStartedAt: null }))).toBe('—');
+    expect(component.lastCycleDuration(instance({ lastCycleCompletedAt: null }))).toBe('—');
+  });
+
   it('derives cycle progress, health warnings and badge severities from the instance stats', () => {
     const { component } = setup();
 
@@ -323,7 +482,7 @@ describe('SearchesTabComponent', () => {
 
     expect(component.instanceTypeSeverity('Radarr')).toBe('warning');
     expect(component.instanceTypeSeverity('Sonarr')).toBe('info');
-    expect(component.instanceTypeSeverity('Lidarr')).toBe('default');
+    expect(component.instanceTypeSeverity('Lidarr')).toBe('lidarr');
 
     expect(component.searchTypeSeverity(SeekerSearchType.Replacement)).toBe('warning');
     expect(component.searchTypeSeverity(SeekerSearchType.Proactive)).toBe('info');
@@ -351,14 +510,203 @@ describe('SearchesTabComponent', () => {
     expect(component.searchReasonSeverity('Whatever')).toBe('default');
   });
 
-  it('formats the cycle duration down to the largest non-zero unit', () => {
+  it('measures a running cycle until now and a completed cycle until its completion', () => {
     const { component } = setup();
 
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-07-31T12:00:00Z'));
 
-    expect(component.formatCycleDuration('2026-07-29T09:00:00Z')).toBe('2d 3h');
-    expect(component.formatCycleDuration('2026-07-31T07:00:00Z')).toBe('5h');
-    expect(component.formatCycleDuration('2026-07-31T11:30:00Z')).toBe('30m');
+    expect(component.cycleDuration(instance({ cycleStartedAt: '2026-07-29T09:00:00Z' }))).toBe('2d 3h');
+    expect(component.cycleDuration(instance({ cycleStartedAt: '2026-07-31T11:30:00Z' }))).toBe('30m');
+    expect(component.cycleDuration(instance({
+      cycleStartedAt: '2026-07-29T09:00:00Z',
+      cycleCompletedAt: '2026-07-29T09:20:00Z',
+    }))).toBe('20m');
+    expect(component.cycleDuration(instance({ cycleStartedAt: null }))).toBe('—');
+  });
+
+  it('toasts the error message when loading search stats fails', () => {
+    const { fixture, toastError } = setup({ summaryLoadFails: true });
+
+    expect(toastError).toHaveBeenCalledWith('Failed to load search stats: summary unavailable');
+    expect(fixture.nativeElement).toBeDefined();
+  });
+
+  it('toasts the error message when loading search events fails', () => {
+    const { fixture, toastError } = setup({ eventsLoadFails: true });
+
+    expect(toastError).toHaveBeenCalledWith('Failed to load search events: events unavailable');
+    expect(fixture.nativeElement).toBeDefined();
+  });
+
+  it('passes currentCycleId to getEvents when current cycle filter is applied with an instance that has a currentCycleId', () => {
+    const { fixture, component, lastQuery } = setup();
+
+    component.openFilters();
+    component.updateDraft('instanceId', 'sonarr-beta');
+    component.updateDraft('cycleFilter', 'current');
+    component.applyFilters();
+    fixture.detectChanges();
+
+    expect(lastQuery().cycleId).toBe('cycle-aaaaaaaa-1111');
+    expect(lastQuery().instanceId).toBe('sonarr-beta');
+  });
+
+  it('does not request events when current cycle filter is applied with an instance lacking currentCycleId', () => {
+    const { fixture, component, queries } = setup();
+    const initialQueryCount = queries.length;
+
+    component.openFilters();
+    component.updateDraft('instanceId', 'radarr-alpha');
+    component.updateDraft('cycleFilter', 'current');
+    component.applyFilters();
+    fixture.detectChanges();
+
+    expect(queries.length).toBe(initialQueryCount);
+  });
+
+  it('does not request events when current cycle filter is applied but summary load fails', () => {
+    const { fixture, component, queries } = setup({ summaryLoadFails: true });
+    const initialQueryCount = queries.length;
+
+    component.openFilters();
+    component.updateDraft('instanceId', 'sonarr-beta');
+    component.updateDraft('cycleFilter', 'current');
+    component.applyFilters();
+    fixture.detectChanges();
+
+    expect(queries.length).toBe(initialQueryCount);
+  });
+
+  describe('reset cycle', () => {
+    function resetButton(fixture: ComponentFixture<SearchesTabComponent>, instanceName: string): HTMLButtonElement {
+      const card = Array.from(fixture.nativeElement.querySelectorAll('.instance-card') as NodeListOf<HTMLElement>)
+        .find((el) => el.querySelector('.instance-card__name')!.textContent!.trim() === instanceName)!;
+      return card.querySelector('.instance-card__reset button') as HTMLButtonElement;
+    }
+
+    it('disables the button until the cycle has searched something', () => {
+      const { fixture } = setup();
+
+      expect(resetButton(fixture, 'Alpha').disabled).toBe(true);
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(false);
+    });
+
+    it('resets the cycle and reloads the summary once the confirmation is accepted', async () => {
+      const { fixture, component, confirm, resetCycle, toastSuccess, summaryCalls } = setup();
+      const before = summaryCalls();
+
+      const accepted = component.resetCycle(RADARR_ZULU);
+      expect(confirm.state()).toMatchObject({ title: 'Reset Cycle', confirmLabel: 'Reset', destructive: true });
+      expect(confirm.state()!.message).toContain('Zulu');
+      confirm.accept();
+      await accepted;
+      fixture.detectChanges();
+
+      expect(resetCycle).toHaveBeenCalledWith('radarr-zulu');
+      expect(toastSuccess).toHaveBeenCalledWith('Cycle reset for Zulu');
+      expect(summaryCalls()).toBe(before + 1);
+    });
+
+    it('leaves the cycle alone when the confirmation is cancelled', async () => {
+      const { component, confirm, resetCycle } = setup();
+
+      const cancelled = component.resetCycle(RADARR_ZULU);
+      confirm.cancel();
+      await cancelled;
+
+      expect(resetCycle).not.toHaveBeenCalled();
+    });
+
+    it('disables the button while the reset is in flight', async () => {
+      const { fixture, component, confirm, resetCycle } = setup();
+      const inFlight = new Subject<null>();
+      resetCycle.mockReturnValueOnce(inFlight);
+
+      const accepted = component.resetCycle(RADARR_ZULU);
+      confirm.accept();
+      await accepted;
+      fixture.detectChanges();
+
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(true);
+      resetButton(fixture, 'Zulu').click();
+      fixture.detectChanges();
+      expect(confirm.state()).toBeNull();
+      expect(resetCycle).toHaveBeenCalledTimes(1);
+
+      inFlight.next(null);
+      inFlight.complete();
+      fixture.detectChanges();
+
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(false);
+    });
+
+    it('keeps a reset in progress when another instance finishes meanwhile', async () => {
+      const { fixture, component, confirm, resetCycle } = setup();
+      const zulu = new Subject<null>();
+      const beta = new Subject<null>();
+      resetCycle.mockImplementation((id: string) => (id === 'radarr-zulu' ? zulu : beta));
+
+      const zuluAccepted = component.resetCycle(RADARR_ZULU);
+      confirm.accept();
+      await zuluAccepted;
+      fixture.detectChanges();
+      const betaAccepted = component.resetCycle(SONARR_BETA);
+      confirm.accept();
+      await betaAccepted;
+      fixture.detectChanges();
+
+      beta.next(null);
+      beta.complete();
+      fixture.detectChanges();
+
+      expect(resetButton(fixture, 'Beta').disabled).toBe(false);
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(true);
+      expect(resetButton(fixture, 'Zulu').classList).toContain('btn--loading');
+
+      zulu.next(null);
+      zulu.complete();
+      fixture.detectChanges();
+
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(false);
+      expect(resetButton(fixture, 'Zulu').classList).not.toContain('btn--loading');
+    });
+
+    it('starts a reset when the button is clicked', async () => {
+      const { fixture, confirm, resetCycle } = setup();
+
+      resetButton(fixture, 'Zulu').click();
+      fixture.detectChanges();
+      expect(confirm.state()).not.toBeNull();
+      confirm.accept();
+      await fixture.whenStable();
+
+      expect(resetCycle).toHaveBeenCalledWith('radarr-zulu');
+    });
+
+    it('re-enables the button when the reset fails', async () => {
+      const { fixture, component, confirm, resetCycle } = setup();
+      const inFlight = new Subject<null>();
+      resetCycle.mockReturnValueOnce(inFlight);
+
+      const accepted = component.resetCycle(RADARR_ZULU);
+      confirm.accept();
+      await accepted;
+      inFlight.error(new ApiError('boom'));
+      fixture.detectChanges();
+
+      expect(resetButton(fixture, 'Zulu').disabled).toBe(false);
+    });
+
+    it('shows the error when the reset fails', async () => {
+      const { component, confirm, resetCycle, toastError } = setup();
+      resetCycle.mockReturnValueOnce(throwError(() => new ApiError('nothing searched yet')));
+
+      const accepted = component.resetCycle(RADARR_ZULU);
+      confirm.accept();
+      await accepted;
+
+      expect(toastError).toHaveBeenCalledWith('nothing searched yet');
+    });
   });
 });

@@ -3,9 +3,10 @@ import { rxResource } from '@angular/core/rxjs-interop';
 import { PageHeaderComponent } from '@layout/page-header/page-header.component';
 import {
   CardComponent, ButtonComponent, ModalComponent, EmptyStateComponent,
-  BadgeComponent, LoadingStateComponent,
+  BadgeComponent, LoadingStateComponent, NewBadgeComponent,
 } from '@ui';
 import { NotificationApi } from '@core/api/notification.api';
+import { ApiError } from '@core/interceptors/error.interceptor';
 import { ToastService } from '@core/services/toast.service';
 import { ConfirmService } from '@core/services/confirm.service';
 import { ThemeService } from '@core/services/theme.service';
@@ -20,7 +21,7 @@ import { NotificationProviderModalComponent } from './notification-provider-moda
   standalone: true,
   imports: [
     PageHeaderComponent, CardComponent, ButtonComponent, ModalComponent,
-    EmptyStateComponent, BadgeComponent, LoadingStateComponent,
+    EmptyStateComponent, BadgeComponent, LoadingStateComponent, NewBadgeComponent,
     NotificationProviderModalComponent,
   ],
   templateUrl: './notifications.component.html',
@@ -56,17 +57,25 @@ export class NotificationsComponent implements HasPendingChanges {
   readonly availableProviders = [
     { type: NotificationProviderType.Apprise, name: 'Apprise', iconUrl: 'icons/ext/apprise.svg', iconLightUrl: 'icons/ext/apprise-light.svg', description: 'github.com/caronc/apprise' },
     { type: NotificationProviderType.Discord, name: 'Discord', iconUrl: 'icons/ext/discord.svg', iconLightUrl: 'icons/ext/discord-light.svg', description: 'discord.com' },
+    { type: NotificationProviderType.Email, name: 'Email', iconUrl: 'icons/ext/email.svg', iconLightUrl: 'icons/ext/email-light.svg', description: 'SMTP email' },
     { type: NotificationProviderType.Gotify, name: 'Gotify', iconUrl: 'icons/ext/gotify.svg', iconLightUrl: 'icons/ext/gotify-light.svg', description: 'gotify.net' },
     { type: NotificationProviderType.Notifiarr, name: 'Notifiarr', iconUrl: 'icons/ext/notifiarr.svg', iconLightUrl: 'icons/ext/notifiarr-light.svg', description: 'notifiarr.com' },
     { type: NotificationProviderType.Ntfy, name: 'ntfy', iconUrl: 'icons/ext/ntfy.svg', iconLightUrl: 'icons/ext/ntfy-light.svg', description: 'ntfy.sh' },
     { type: NotificationProviderType.Pushover, name: 'Pushover', iconUrl: 'icons/ext/pushover.svg', iconLightUrl: 'icons/ext/pushover-light.svg', description: 'pushover.net' },
     { type: NotificationProviderType.Telegram, name: 'Telegram', iconUrl: 'icons/ext/telegram.svg', iconLightUrl: 'icons/ext/telegram-light.svg', description: 'core.telegram.org/bots' },
+    { type: NotificationProviderType.Webhook, name: 'Webhook', iconUrl: 'icons/ext/webhook.svg', iconLightUrl: 'icons/ext/webhook-light.svg', description: 'Generic JSON webhook' },
   ];
+
+  readonly newFeatureIds: Partial<Record<NotificationProviderType, string>> = {
+    [NotificationProviderType.Webhook]: 'webhook-notifications',
+    [NotificationProviderType.Email]: 'email-notifications',
+  };
 
   constructor() {
     effect(() => {
-      if (this.providersResource.error()) {
-        this.toast.error('Failed to load notification providers');
+      const err = this.providersResource.error();
+      if (err) {
+        this.toast.error(`Failed to load notification providers: ${err.message}`);
       }
     });
 
@@ -117,7 +126,7 @@ export class NotificationsComponent implements HasPendingChanges {
         this.toast.success('Provider deleted');
         this.providersResource.reload();
       },
-      error: () => this.toast.error('Failed to delete provider'),
+      error: (err: ApiError) => this.toast.error(err.message),
     });
   }
 

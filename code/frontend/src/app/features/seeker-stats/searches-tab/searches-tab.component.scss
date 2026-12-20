@@ -1,6 +1,7 @@
 @use 'responsive' as *;
 @use 'data-toolbar' as *;
 @use 'page-animations' as *;
+@use 'glass' as *;
 
 :host {
   @include page-section-stagger;
@@ -36,9 +37,9 @@
     font-weight: 600;
     color: var(--text-primary);
 
-    &--warning { color: var(--color-warning); }
-    &--success { color: var(--color-success); }
-    &--info { color: var(--color-primary); }
+    &--warning { color: var(--color-warning-text); }
+    &--success { color: var(--color-success-text); }
+    &--info { color: var(--color-primary-fg); }
   }
 
   &__label {
@@ -89,8 +90,8 @@
   }
 
   &__warning-icon {
-    color: var(--color-warning);
-    font-size: 16px;
+    color: var(--color-warning-text);
+    font-size: var(--icon-md);
     flex-shrink: 0;
   }
 
@@ -126,6 +127,13 @@
     }
   }
 
+  &__progress-remaining {
+    margin-left: var(--space-1);
+    font-family: inherit;
+    font-size: var(--font-size-xs);
+    color: var(--text-tertiary);
+  }
+
   &__progress-track {
     height: 5px;
     background: var(--glass-bg);
@@ -142,19 +150,70 @@
     min-width: 0;
   }
 
+  &__progress-complete {
+    display: inline-block;
+    margin-top: var(--space-1-5);
+    font-size: var(--font-size-xs);
+    color: var(--color-success-text);
+  }
+
+  &__funnel {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    margin-bottom: var(--space-3);
+  }
+
+  &__funnel-stages,
+  &__funnel-split {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-1) var(--space-2);
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    font-size: var(--font-size-xs);
+    color: var(--text-tertiary);
+  }
+
+  &__funnel-stages &__funnel-stage + &__funnel-stage::before {
+    content: '›';
+    margin-right: var(--space-2);
+  }
+
+  &__funnel-split &__funnel-stage + &__funnel-stage::before {
+    content: '·';
+    margin-right: var(--space-2);
+  }
+
+  &__funnel-stage strong {
+    font-family: var(--font-mono);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
   &__stats {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: var(--space-3);
     padding-top: var(--space-3);
     border-top: 1px solid var(--divider);
   }
 
+  // Subgrid rows line the labels up even when a value wraps.
   &__stat {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
+    display: grid;
+    grid-row: span 2;
+    grid-template-rows: subgrid;
+    row-gap: var(--space-1);
     min-width: 0;
+
+    // A block host adds a line box at the card's font size, which pushes
+    // tooltipped labels below plain ones.
+    > app-tooltip {
+      display: flex;
+      align-items: flex-start;
+    }
   }
 
   &__stat-value {
@@ -178,10 +237,17 @@
 
   &__footer {
     display: flex;
-    justify-content: flex-end;
+    align-items: center;
+    justify-content: space-between;
     margin-top: var(--space-3);
     padding-top: var(--space-2);
     border-top: 1px solid var(--divider);
+  }
+
+  &__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
   }
 
   &__cycle-chip {
@@ -245,55 +311,13 @@
   }
 
   &--active {
-    color: var(--color-primary);
+    color: var(--color-primary-fg);
     background: var(--color-primary-subtle);
     border-color: var(--color-primary);
   }
 }
 
 // Expanded row detail
-
-.event-detail {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-3);
-
-  &__chips {
-    display: flex;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-    align-items: center;
-  }
-
-  &__section {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-1);
-  }
-
-  &__label {
-    font-size: var(--font-size-xs);
-    color: var(--text-tertiary);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
-  &__value {
-    font-size: var(--font-size-sm);
-    color: var(--text-primary);
-    overflow-wrap: anywhere;
-    word-break: normal;
-  }
-
-  &__cycle {
-    font-family: var(--font-mono);
-    font-size: var(--font-size-xs);
-    color: var(--text-tertiary);
-    background: var(--glass-bg);
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-  }
-}
 
 // List rows (legacy styles — kept for potential reuse)
 
@@ -304,20 +328,7 @@
   position: relative;
   overflow: hidden;
 
-  &::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(90deg, transparent, rgba(var(--accent-rgb), 0.06), transparent);
-    transform: translateX(-100%);
-    transition: transform var(--duration-normal) var(--ease-default);
-    pointer-events: none;
-    z-index: 0;
-  }
-
-  &:hover::before {
-    transform: translateX(100%);
-  }
+  @include glow-rail;
 
   &:hover {
     background: var(--glass-bg);
@@ -332,8 +343,8 @@
   }
 
   &__icon {
-    color: var(--color-primary);
-    font-size: 18px;
+    color: var(--color-primary-fg);
+    font-size: var(--icon-lg);
     flex-shrink: 0;
   }
 
@@ -341,14 +352,7 @@
     font-weight: 500;
     color: var(--text-primary);
     padding: 0 var(--space-4) var(--space-2);
-    word-break: break-word;
-  }
-
-  &__extra {
-    font-family: var(--font-mono);
-    font-size: var(--font-size-xs);
-    color: var(--text-tertiary);
-    margin-left: var(--space-1);
+    overflow-wrap: anywhere;
   }
 
   &__cycle {
@@ -377,14 +381,14 @@
   }
 
   &__detail-icon {
-    font-size: 14px;
-    color: var(--color-success);
+    font-size: var(--icon-sm);
+    color: var(--color-success-text);
     flex-shrink: 0;
   }
 
   &__detail-text {
     min-width: 0;
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
 }
 
@@ -408,6 +412,11 @@
 
   .instance-cards {
     grid-template-columns: 1fr;
+  }
+
+  .instance-card__stats {
+    grid-template-columns: repeat(2, 1fr);
+    row-gap: var(--space-3);
   }
 
   .list-row__main {

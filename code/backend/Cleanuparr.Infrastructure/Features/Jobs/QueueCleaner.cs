@@ -1,9 +1,11 @@
 ﻿using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Events.Interfaces;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
+using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
 using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Infrastructure.Features.Ollama;
 using Cleanuparr.Infrastructure.Helpers;
@@ -14,7 +16,7 @@ using Cleanuparr.Persistence.Models.Configuration;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
 using Cleanuparr.Persistence.Models.Configuration.General;
 using Cleanuparr.Persistence.Models.Configuration.QueueCleaner;
-using MassTransit;
+using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,6 +28,7 @@ namespace Cleanuparr.Infrastructure.Features.Jobs;
 public sealed class QueueCleaner : GenericHandler
 {
     private readonly IConnectivityChecker _connectivityChecker;
+    private readonly IQueueCheckService _queueCheckService;
     private readonly ILazyLibrarianEvaluator _lazyLibrarianService;
     private readonly IAiImportBudget _aiImportBudget;
 
@@ -33,21 +36,25 @@ public sealed class QueueCleaner : GenericHandler
         ILogger<QueueCleaner> logger,
         DataContext dataContext,
         IMemoryCache cache,
-        IBus messageBus,
+        ChannelWriter<QueueItemRemoveRequest> removalQueue,
         IArrClientFactory arrClientFactory,
-        IArrQueueIterator arrArrQueueIterator,
+        IArrQueueReader arrQueueReader,
         IDownloadServiceFactory downloadServiceFactory,
         IEventPublisher eventPublisher,
         IDryRunInterceptor dryRunInterceptor,
         IConnectivityChecker connectivityChecker,
+        IForceImportService forceImportService,
+        IQueueCheckService queueCheckService,
         [FromKeyedServices(ILazyLibrarianEvaluator.QueueCleanerKey)] ILazyLibrarianEvaluator lazyLibrarianService,
         IAiImportBudget aiImportBudget
     ) : base(
-        logger, dataContext, cache, messageBus,
-        arrClientFactory, arrArrQueueIterator, downloadServiceFactory, eventPublisher, dryRunInterceptor
+        logger, dataContext, cache, removalQueue,
+        arrClientFactory, arrQueueReader, downloadServiceFactory, eventPublisher, dryRunInterceptor,
+        forceImportService
     )
     {
         _connectivityChecker = connectivityChecker;
+        _queueCheckService = queueCheckService;
         _lazyLibrarianService = lazyLibrarianService;
         _aiImportBudget = aiImportBudget;
     }
@@ -72,7 +79,7 @@ public sealed class QueueCleaner : GenericHandler
             .OrderByDescending(r => r.MaxCompletionPercentage)
             .ThenByDescending(r => r.MinCompletionPercentage)
             .AsNoTracking()
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
             
         if (stallRules.Count is 0)
         {
@@ -86,7 +93,7 @@ public sealed class QueueCleaner : GenericHandler
             .OrderByDescending(r => r.MaxCompletionPercentage)
             .ThenByDescending(r => r.MinCompletionPercentage)
             .AsNoTracking()
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
             
         if (slowRules.Count is 0)
         {
@@ -102,6 +109,7 @@ public sealed class QueueCleaner : GenericHandler
         var whisparrConfig = ContextProvider.Get<ArrConfig>(nameof(InstanceType.Whisparr));
         var sportarrConfig = ContextProvider.Get<ArrConfig>(nameof(InstanceType.Sportarr));
         ArrConfig lazyLibrarianConfig = ContextProvider.Get<ArrConfig>(nameof(InstanceType.LazyLibrarian));
+        ArrConfig chaptarrConfig = ContextProvider.Get<ArrConfig>(nameof(InstanceType.Chaptarr));
 
         await ProcessArrConfigAsync(sonarrConfig);
         await ProcessArrConfigAsync(radarrConfig);
@@ -110,6 +118,7 @@ public sealed class QueueCleaner : GenericHandler
         await ProcessArrConfigAsync(whisparrConfig);
         await ProcessArrConfigAsync(sportarrConfig);
         await ProcessArrConfigAsync(lazyLibrarianConfig);
+        await ProcessArrConfigAsync(chaptarrConfig);
     }
 
     protected override async Task ProcessInstanceAsync(ArrInstance instance)
@@ -139,172 +148,164 @@ public sealed class QueueCleaner : GenericHandler
         }
 
         IArrClient arrClient = _arrClientFactory.GetClient(instance.ArrConfig.Type, instance.Version);
-        bool hasEnabledTorrentClients = ContextProvider
-            .Get<List<DownloadClientConfig>>(nameof(DownloadClientConfig))
+        List<DownloadClientConfig> configuredClients = ContextProvider.Get<List<DownloadClientConfig>>(nameof(DownloadClientConfig));
+        bool hasEnabledTorrentClients = configuredClients
             .Where(x => x.Type == DownloadClientType.Torrent)
             .Any(x => x.Enabled);
+        bool hasEnabledUsenetClients = configuredClients
+            .Where(x => x.Type == DownloadClientType.Usenet)
+            .Any(x => x.Enabled);
 
-        await _arrArrQueueIterator.Iterate(arrClient, instance, async items =>
+        HashSet<string> queuedDownloadIds = new(StringComparer.InvariantCultureIgnoreCase);
+
+        List<QueueRecord> queueRecords = await _arrQueueReader.ReadAllAsync(arrClient, instance);
+
+        List<IGrouping<string, QueueRecord>> groups = queueRecords
+            .GroupBy(x => x.DownloadId)
+            .ToList();
+
+        foreach (IGrouping<string, QueueRecord> group in groups)
         {
-            var groups = items
-                .GroupBy(x => x.DownloadId)
-                .ToList();
+            QueueRecord record = group.First();
+            queuedDownloadIds.Add(record.DownloadId);
 
-            foreach (var group in groups)
+            if (!arrClient.IsRecordValid(record))
             {
-                QueueRecord record = group.First();
-
-                if (!arrClient.IsRecordValid(record))
-                {
-                    continue;
-                }
-                
-                if (record.IsIgnored(ignoredDownloads))
-                {
-                    _logger.LogInformation("skip | download is ignored | {name}", record.Title);
-                    continue;
-                }
-                
-                _logger.LogDebug("processing | {title} | {id}", record.Title, record.DownloadId);
-                
-                bool hasContentId = arrClient.HasContentId(record);
-
-                if (!hasContentId)
-                {
-                    if (!queueCleanerConfig.ProcessNoContentId)
-                    {
-                        _logger.LogInformation("skip | item is missing the content id | {title}", record.Title);
-                        continue;
-                    }
-                    
-                    _logger.LogDebug("item is missing the content id | {title}", record.Title);
-                }
-                
-                string downloadRemovalKey = CacheKeys.DownloadMarkedForRemoval(record.DownloadId, instance.Url);
-                
-                if (_cache.TryGetValue(downloadRemovalKey, out bool _))
-                {
-                    _logger.LogDebug("skip | already marked for removal | {title}", record.Title);
-                    continue;
-                }
-                
-                // push record to context
-                ContextProvider.Set(nameof(QueueRecord), record);
-
-                DownloadCheckResult downloadCheckResult = new();
-                bool isTorrent = record.Protocol.Contains("torrent", StringComparison.InvariantCultureIgnoreCase);
-                DownloadClientConfig? foundInClient = null;
-
-                if (isTorrent)
-                {
-                    var torrentClients = downloadServices
-                        .Where(x => x.ClientConfig.Type is DownloadClientType.Torrent)
-                        .ToList();
-
-                    if (torrentClients.Count > 0)
-                    {
-                        // Check each download client for the download item
-                        foreach (var downloadService in torrentClients)
-                        {
-                            try
-                            {
-                                // Get torrent info from download service for rule evaluation
-                                downloadCheckResult = await downloadService
-                                    .ShouldRemoveFromArrQueueAsync(record.DownloadId, ignoredDownloads);
-
-                                if (downloadCheckResult.Found)
-                                {
-                                    foundInClient = downloadService.ClientConfig;
-                                    break;
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                _logger.LogError(ex, "Error checking download {dName} with download client {cName}",
-                                    record.Title, downloadService.ClientConfig.Name);
-                            }
-                        }
-
-                        if (!downloadCheckResult.Found)
-                        {
-                            _logger.LogWarning("Download not found in any torrent client | {title}", record.Title);
-                        }
-                    }
-                }
-
-                if (downloadCheckResult.ShouldRemove)
-                {
-                    bool changeCategory = downloadCheckResult.ChangeCategory;
-                    bool removeFromClient = !changeCategory && (!downloadCheckResult.IsPrivate || downloadCheckResult.DeleteFromClient);
-
-                    await PublishQueueItemRemoveRequest(
-                        instance,
-                        record,
-                        group.Count() > 1,
-                        removeFromClient,
-                        downloadCheckResult.DeleteReason,
-                        skipSearch: !hasContentId,
-                        downloadClient: foundInClient,
-                        changeCategory: changeCategory
-                    );
-
-                    continue;
-                }
-
-                // Skip failed import check if torrent is not found in client and skipIfNotFoundInClient is enabled
-                if (isTorrent && hasEnabledTorrentClients && !downloadCheckResult.Found && queueCleanerConfig.FailedImport.SkipIfNotFoundInClient)
-                {
-                    _logger.LogInformation("skip | torrent not found in any torrent client | {title}", record.Title);
-                    continue;
-                }
-
-                // AI-assisted import: attempt to recover a record stuck due to a series-by-ID
-                // grab-history mismatch before it is evaluated for strikes/removal. Imported
-                // records are handled by Sonarr's own import completion and must not also be
-                // struck this tick. Skipped falls through to the existing failed import check
-                // unchanged (the user's configured patterns still gate it). FallThrough also
-                // falls through to the failed import check, but bypasses the user's pattern
-                // filter: AI-import already made its own definitive "cannot be resolved"
-                // determination, which the user's pattern list was never meant to cover.
-                AiImportOutcome aiImportOutcome = await arrClient
-                    .TryAiAssistedImportAsync(instance, record, downloadCheckResult.IsPrivate);
-
-                if (aiImportOutcome is AiImportOutcome.Imported)
-                {
-                    _logger.LogDebug("skip | AI-assisted import triggered | {title}", record.Title);
-                    continue;
-                }
-
-                // Failed import check
-                bool shouldRemoveFromArr = await arrClient
-                    .ShouldRemoveFromQueue(
-                        instance.ArrConfig.Type,
-                        record,
-                        downloadCheckResult.IsPrivate,
-                        instance.ArrConfig.FailedImportMaxStrikes,
-                        bypassFailedImportPatternFilter: aiImportOutcome is AiImportOutcome.FallThrough);
-
-                if (shouldRemoveFromArr)
-                {
-                    bool changeCategory = queueCleanerConfig.FailedImport.ChangeCategory;
-                    bool removeFromClient = !changeCategory && (!downloadCheckResult.IsPrivate || queueCleanerConfig.FailedImport.DeletePrivate);
-
-                    await PublishQueueItemRemoveRequest(
-                        instance,
-                        record,
-                        group.Count() > 1,
-                        removeFromClient,
-                        DeleteReason.FailedImport,
-                        skipSearch: !hasContentId,
-                        downloadClient: foundInClient,
-                        changeCategory: changeCategory
-                    );
-
-                    continue;
-                }
-                
-                _logger.LogDebug("skip | {title}", record.Title);
+                continue;
             }
-        });
+
+            if (record.IsIgnored(ignoredDownloads))
+            {
+                _logger.LogInformation("skip | download is ignored | {name}", record.Title);
+                continue;
+            }
+
+            _logger.LogDebug("processing | {title} | {id}", record.Title, record.DownloadId);
+
+            bool hasContentId = arrClient.HasContentId(record);
+
+            if (!hasContentId)
+            {
+                if (!queueCleanerConfig.ProcessNoContentId)
+                {
+                    _logger.LogInformation("skip | item is missing the content id | {title}", record.Title);
+                    continue;
+                }
+
+                _logger.LogDebug("item is missing the content id | {title}", record.Title);
+            }
+
+            string downloadRemovalKey = CacheKeys.DownloadMarkedForRemoval(record.DownloadId, instance.Url);
+
+            if (_cache.TryGetValue(downloadRemovalKey, out bool _))
+            {
+                _logger.LogDebug("skip | already marked for removal | {title}", record.Title);
+                continue;
+            }
+
+            ContextProvider.Set(nameof(QueueRecord), record);
+
+            bool? isUpgrade = hasContentId && arrClient is IUpgradeDetectionCapable upgradeDetectionCapable
+                ? upgradeDetectionCapable.IsUpgrade(group.ToList())
+                : null;
+            ContextProvider.Set(ContextProvider.Keys.IsUpgrade, isUpgrade!);
+
+            (DownloadCheckResult downloadCheckResult, DownloadClientConfig? foundInClient) = await FindInClientsAsync<IQueueCheckCapable, DownloadCheckResult>(
+                record,
+                downloadServices,
+                downloadService => _queueCheckService.CheckAsync(downloadService, record.DownloadId, ignoredDownloads),
+                x => x.Found
+            );
+
+            if (downloadCheckResult.ShouldRemove)
+            {
+                bool changeCategory = downloadCheckResult.ChangeCategory;
+                bool removeFromClient = !changeCategory && (!downloadCheckResult.IsPrivate || downloadCheckResult.DeleteFromClient);
+
+                await PublishQueueItemRemoveRequest(
+                    instance,
+                    group.ToList(),
+                    removeFromClient,
+                    downloadCheckResult.DeleteReason,
+                    skipSearch: !hasContentId,
+                    downloadClient: foundInClient,
+                    changeCategory: changeCategory
+                );
+
+                continue;
+            }
+
+            // Runs before the client check below: a torrent missing from the client can still be imported.
+            ForceImportOutcome forceImport = await _forceImportService.TryImportAsync(arrClient, instance, record);
+
+            // A deferred import must not collect strikes while the arr works.
+            if (forceImport is not ForceImportOutcome.NotApplicable)
+            {
+                continue;
+            }
+
+            // Skip failed import check if the download is not found in any client of its protocol and skipIfNotFoundInClient is enabled
+            bool skipIfNotFoundInClient = GetClientType(record) switch
+            {
+                DownloadClientType.Torrent => hasEnabledTorrentClients,
+                DownloadClientType.Usenet => hasEnabledUsenetClients,
+                _ => false
+            };
+
+            if (skipIfNotFoundInClient && !downloadCheckResult.Found && queueCleanerConfig.FailedImport.SkipIfNotFoundInClient)
+            {
+                _logger.LogInformation("skip | download not found in any client | {Title}", record.Title);
+                continue;
+            }
+
+            // AI-assisted import: attempt to recover a record stuck due to a series-by-ID
+            // grab-history mismatch before it is evaluated for strikes/removal. Imported
+            // records are handled by Sonarr's own import completion and must not also be
+            // struck this tick. Skipped falls through to the existing failed import check
+            // unchanged (the user's configured patterns still gate it). FallThrough also
+            // falls through to the failed import check, but bypasses the user's pattern
+            // filter: AI-import already made its own definitive "cannot be resolved"
+            // determination, which the user's pattern list was never meant to cover.
+            AiImportOutcome aiImportOutcome = await arrClient
+                .TryAiAssistedImportAsync(instance, record, downloadCheckResult.IsPrivate);
+
+            if (aiImportOutcome is AiImportOutcome.Imported)
+            {
+                _logger.LogDebug("skip | AI-assisted import triggered | {title}", record.Title);
+                continue;
+            }
+
+            // Failed import check
+            bool shouldRemoveFromArr = await arrClient
+                .ShouldRemoveFromQueue(
+                    instance.ArrConfig.Type,
+                    record,
+                    downloadCheckResult.IsPrivate,
+                    instance.ArrConfig.FailedImportMaxStrikes,
+                    bypassFailedImportPatternFilter: aiImportOutcome is AiImportOutcome.FallThrough);
+
+            if (shouldRemoveFromArr)
+            {
+                bool changeCategory = queueCleanerConfig.FailedImport.ChangeCategory && GetClientType(record) is DownloadClientType.Torrent;
+                bool removeFromClient = !changeCategory && (!downloadCheckResult.IsPrivate || queueCleanerConfig.FailedImport.DeletePrivate);
+
+                await PublishQueueItemRemoveRequest(
+                    instance,
+                    group.ToList(),
+                    removeFromClient,
+                    DeleteReason.FailedImport,
+                    skipSearch: !hasContentId,
+                    downloadClient: foundInClient,
+                    changeCategory: changeCategory
+                );
+
+                continue;
+            }
+
+            _logger.LogDebug("skip | {title}", record.Title);
+        }
+
+        // A download the arr dropped from its queue has landed only if the arr's history says so.
+        await _forceImportService.ReconcileAsync(arrClient, instance, queuedDownloadIds);
     }
 }

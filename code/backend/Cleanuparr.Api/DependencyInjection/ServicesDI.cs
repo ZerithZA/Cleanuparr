@@ -4,6 +4,7 @@ using Cleanuparr.Infrastructure.Features.LazyLibrarian;
 using Cleanuparr.Infrastructure.Events;
 using Cleanuparr.Infrastructure.Events.Interfaces;
 using Cleanuparr.Infrastructure.Features.Arr;
+using Cleanuparr.Infrastructure.Features.Arr.ForceImport;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Infrastructure.Features.Auth;
 using Cleanuparr.Infrastructure.Features.BlacklistSync;
@@ -11,11 +12,13 @@ using Cleanuparr.Infrastructure.Features.DownloadCleaner.Services;
 using Cleanuparr.Infrastructure.Features.DownloadClient;
 using Cleanuparr.Infrastructure.Features.DownloadRemover;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Interfaces;
+using Cleanuparr.Infrastructure.Features.DryRun;
 using Cleanuparr.Infrastructure.Features.Files;
 using Cleanuparr.Infrastructure.Features.ItemStriker;
 using Cleanuparr.Infrastructure.Features.Jobs;
 using Cleanuparr.Infrastructure.Features.MalwareBlocker;
 using Cleanuparr.Infrastructure.Features.Ollama;
+using Cleanuparr.Infrastructure.Features.Seeker;
 using Cleanuparr.Infrastructure.Helpers;
 using Cleanuparr.Infrastructure.Interceptors;
 using Cleanuparr.Infrastructure.Services;
@@ -40,9 +43,13 @@ public static class ServicesDI
             .AddScoped<LoginAttemptTracker>()
             .AddScoped<IPlexAuthService, PlexAuthService>()
             .AddScoped<IOidcAuthService, OidcAuthService>()
+            .AddHostedService<OidcCleanupService>()
             .AddScoped<IEventPublisher, EventPublisher>()
             .AddHostedService<EventCleanupService>()
             .AddScoped<IDryRunInterceptor, DryRunInterceptor>()
+            .AddScoped<IDryRunPurger, DryRunPurger>()
+            .AddSingleton<DryRunActivity>()
+            .AddSingleton<SeekerCycleLock>()
             .AddScoped<CertificateValidationService>()
             .AddSingleton<IAiImportBudget, AiImportBudget>()
             .AddScoped<IOllamaClient, OllamaClient>()
@@ -51,6 +58,7 @@ public static class ServicesDI
             .AddScoped<IRadarrClient, RadarrClient>()
             .AddScoped<ILidarrClient, LidarrClient>()
             .AddScoped<IReadarrClient, ReadarrClient>()
+            .AddScoped<IChaptarrClient, ChaptarrClient>()
             .AddScoped<IWhisparrV2Client, WhisparrV2Client>()
             .AddScoped<IWhisparrV3Client, WhisparrV3Client>()
             .AddScoped<ILazyLibrarianService, LazyLibrarianService>()
@@ -64,18 +72,23 @@ public static class ServicesDI
             .AddScoped<DownloadCleaner>()
             .AddScoped<ISeedingRulesCleanupService, SeedingRulesCleanupService>()
             .AddScoped<IUnlinkedDownloadsService, UnlinkedDownloadsService>()
+            .AddScoped<ICategoryChangeService, CategoryChangeService>()
             .AddScoped<IDeadTorrentService, DeadTorrentService>()
+            .AddScoped<IQueueCheckService, QueueCheckService>()
+            .AddScoped<IFileBlockingService, FileBlockingService>()
             .AddScoped<IOrphanedFilesCleanupService, OrphanedFilesCleanupService>()
             .AddScoped<Seeker>()
+            .AddScoped<SeekerUnitEvaluator>()
             .AddScoped<CustomFormatScoreSyncer>()
             .AddScoped<IQueueItemRemover, QueueItemRemover>()
             .AddScoped<IFilenameEvaluator, FilenameEvaluator>()
             .AddScoped<IHardLinkFileService, HardLinkFileService>()
             .AddScoped<IUnixHardLinkFileService, UnixHardLinkFileService>()
             .AddScoped<IWindowsHardLinkFileService, WindowsHardLinkFileService>()
-            .AddScoped<IArrQueueIterator, ArrQueueIterator>()
+            .AddScoped<IArrQueueReader, ArrQueueReader>()
             .AddScoped<IDownloadServiceFactory, DownloadServiceFactory>()
             .AddScoped<IStriker, Striker>()
+            .AddScoped<IForceImportService, ForceImportService>()
             .AddScoped<IConnectivityChecker, ConnectivityChecker>()
             .AddScoped<FileReader>()
             .AddScoped<IQueueRuleManager, QueueRuleManager>()

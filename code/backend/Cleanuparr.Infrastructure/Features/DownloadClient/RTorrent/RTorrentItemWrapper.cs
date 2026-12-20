@@ -1,5 +1,6 @@
 using Cleanuparr.Domain.Entities;
 using Cleanuparr.Domain.Entities.RTorrent.Response;
+using Cleanuparr.Domain.Enums;
 using Cleanuparr.Infrastructure.Services;
 
 namespace Cleanuparr.Infrastructure.Features.DownloadClient.RTorrent;
@@ -13,12 +14,17 @@ public sealed class RTorrentItemWrapper : ITorrentItemWrapper
     private readonly IReadOnlyList<string> _trackers;
     private readonly Lazy<IReadOnlyList<string>> _trackerDomains;
     private string? _category;
+    private readonly TimeProvider _timeProvider;
+    private readonly bool _useFloodTags;
+    private IReadOnlyList<string> _tags = [];
 
-    public RTorrentItemWrapper(RTorrentTorrent torrent, IReadOnlyList<string>? trackers = null)
+    public RTorrentItemWrapper(RTorrentTorrent torrent, IReadOnlyList<string>? trackers, TimeProvider timeProvider, bool useFloodTags)
     {
         Info = torrent ?? throw new ArgumentNullException(nameof(torrent));
+        _timeProvider = timeProvider;
         _trackers = trackers ?? torrent.Trackers ?? [];
-        _category = torrent.Label;
+        _useFloodTags = useFloodTags;
+        Category = torrent.Label;
         _trackerDomains = new Lazy<IReadOnlyList<string>>(() => _trackers
             .Select(url => UriService.GetDomain(url))
             .Where(d => d is not null)
@@ -27,7 +33,7 @@ public sealed class RTorrentItemWrapper : ITorrentItemWrapper
             .AsReadOnly());
     }
 
-    public string Hash => Info.Hash;
+    public string DownloadId => Info.Hash;
 
     public string Name => Info.Name;
 
@@ -52,28 +58,77 @@ public sealed class RTorrentItemWrapper : ITorrentItemWrapper
     /// <remarks>rTorrent does not expose seeder counts; always returns <see langword="null"/>.</remarks>
     public int? SeederCount => null;
 
+    /// <inheritdoc/>
+    /// <remarks>Cleanuparr fetches no rTorrent tracker state, and the API rejects this feature for rTorrent; always returns <see cref="TrackerHealth.Unsupported"/>.</remarks>
+    public TrackerHealth TrackerHealth => TrackerHealth.Unsupported;
+
+    /// <inheritdoc/>
+    /// <remarks>rTorrent does not expose the time a torrent was added; always returns <see langword="null"/>.</remarks>
+    public DateTimeOffset? AddedOn => null;
+
     public long Eta => CalculateEta();
 
     public long SeedingTimeSeconds => CalculateSeedingTime();
 
     public DateTime? LastActivityTime => null;
 
+    /// <summary>
+    /// The raw rTorrent label. With Flood tags on, setting it also re-parses <see cref="Tags"/>.
+    /// </summary>
     public string? Category
     {
         get => _category;
-        set => _category = value;
+        set
+        {
+            _category = value;
+            _tags = _useFloodTags ? FloodTags.Parse(value) : [];
+        }
     }
 
-    public string SavePath => Info.BasePath ?? string.Empty;
+    /// <inheritdoc/>
+    /// <remarks>
+    /// rTorrent empties d.base_path on closed torrents after a restart; d.directory survives.
+    /// For a single-file torrent, d.directory holds the parent folder.
+    /// </remarks>
+    public string SavePath
+    {
+        get
+        {
+            if (!string.IsNullOrEmpty(Info.BasePath))
+            {
+                return Info.BasePath;
+            }
+
+            if (string.IsNullOrEmpty(Info.Directory))
+            {
+                return string.Empty;
+            }
+
+            return Info.IsMultiFile == 1 ? Info.Directory : Path.Combine(Info.Directory, Info.Name);
+        }
+    }
 
     public IReadOnlyList<string> TrackerDomains => _trackerDomains.Value;
 
-    public IReadOnlyList<string> Tags => Array.Empty<string>();
+    public IReadOnlyList<string> Tags => _tags;
 
     /// <summary>
-    /// Downloading when state is 1 (started) and complete is 0 (not finished)
+    /// Stopped when state is 0, or paused (state 1, not active)
     /// </summary>
-    public bool IsDownloading() => Info.State == 1 && Info.Complete == 0;
+    public bool IsStopped => Info.State == 0 || Info.IsActive == 0;
+
+    /// <summary>
+    /// Downloading when started, active and not finished
+    /// </summary>
+    public bool IsDownloading() => Info is { State: 1, IsActive: 1, Complete: 0 };
+
+    /// <summary>
+    /// rTorrent reports no error state.
+    /// </summary>
+    public bool IsErrored() => false;
+
+    /// <inheritdoc/>
+    public string? ErrorMessage => null;
 
     /// <summary>
     /// Stalled when downloading but no download speed and no ETA
@@ -89,12 +144,17 @@ public sealed class RTorrentItemWrapper : ITorrentItemWrapper
 
         foreach (string pattern in ignoredDownloads)
         {
-            if (Hash.Equals(pattern, StringComparison.InvariantCultureIgnoreCase))
+            if (DownloadId.Equals(pattern, StringComparison.InvariantCultureIgnoreCase))
             {
                 return true;
             }
 
             if (Category?.Equals(pattern, StringComparison.InvariantCultureIgnoreCase) is true)
+            {
+                return true;
+            }
+
+            if (_tags.Contains(pattern, StringComparer.InvariantCultureIgnoreCase))
             {
                 return true;
             }
@@ -131,7 +191,7 @@ public sealed class RTorrentItemWrapper : ITorrentItemWrapper
             return 0;
         }
 
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        long now = _timeProvider.GetUtcNow().ToUnixTimeSeconds();
         var seedingTime = now - Info.TimestampFinished;
         return seedingTime > 0 ? seedingTime : 0;
     }

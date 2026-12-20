@@ -9,17 +9,34 @@ import {
   DrawerComponent,
 } from '@ui';
 import type { SelectOption } from '@ui';
-import type { BadgeSeverity } from '@ui/badge/badge.component';
 import { AnimatedCounterComponent } from '@ui/animated-counter/animated-counter.component';
 import { SearchStatsApi, SearchEventsSortBy, SortDirection } from '@core/api/search-stats.api';
 import type { SearchEventsQuery } from '@core/api/search-stats.api';
 import type { SearchStatsSummary, SearchEvent, InstanceSearchStat } from '@core/models/search-stats.models';
 import type { PaginatedResult } from '@core/models/pagination.model';
-import { SeekerSearchType, SeekerSearchReason, SearchCommandStatus } from '@core/models/search-stats.models';
+import { SeekerSearchType, SeekerSearchReason, SeekerContentKind, SearchCommandStatus } from '@core/models/search-stats.models';
 import { AppHubService } from '@core/realtime/app-hub.service';
 import { ToastService } from '@core/services/toast.service';
-import { PaginationService } from '@core/services/pagination.service';
+import { ConfirmService } from '@core/services/confirm.service';
+import type { ApiError } from '@core/interceptors/error.interceptor';
+import { PaginationService, PAGE_SIZE_STORAGE_KEYS } from '@core/services/pagination.service';
 import { StickyAwareDirective } from '@core/directives/sticky-aware.directive';
+import { instanceTypeSeverity } from '@shared/utils/instance-display.util';
+import { createFilterDrawer } from '@shared/utils/filter-drawer.util';
+import {
+  cycleProgress,
+  formatCycleDuration,
+  formatDurationBetween,
+  formatGrabbedItems,
+  formatSearchReason,
+  funnelStages,
+  instanceHealthWarning,
+  searchReasonSeverity,
+  searchStatusSeverity,
+  searchTypeSeverity,
+} from './search-display.util';
+import { NewBadgeComponent } from '@ui/new-badge/new-badge.component';
+import { SeekerPreviewDrawerComponent } from './seeker-preview-drawer/seeker-preview-drawer.component';
 
 type CycleFilter = 'current' | 'all';
 type TriState = 'any' | 'true' | 'false';
@@ -27,12 +44,13 @@ type TriState = 'any' | 'true' | 'false';
 const DEFAULT_SORT_BY = SearchEventsSortBy.Timestamp;
 const DEFAULT_SORT_DIRECTION = SortDirection.Desc;
 
-interface AdvancedFilters {
+interface AdvancedFilters extends Record<string, unknown> {
   instanceId: string;
   cycleFilter: CycleFilter;
   statuses: SearchCommandStatus[];
   searchType: SeekerSearchType | '';
   searchReason: SeekerSearchReason | '';
+  contentKind: SeekerContentKind | '';
   grabbed: TriState;
 }
 
@@ -42,6 +60,7 @@ const EMPTY_FILTERS: AdvancedFilters = {
   statuses: [],
   searchType: '',
   searchReason: '',
+  contentKind: '',
   grabbed: 'any',
 };
 
@@ -69,17 +88,18 @@ const STATUS_OPTIONS: readonly { value: SearchCommandStatus; label: string }[] =
     TooltipComponent,
     DrawerComponent,
     StickyAwareDirective,
+    NewBadgeComponent,
+    SeekerPreviewDrawerComponent,
   ],
   templateUrl: './searches-tab.component.html',
   styleUrl: './searches-tab.component.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class SearchesTabComponent {
-  private static readonly PAGE_SIZE_KEY = 'cleanuparr-page-size-seeker-searches';
-
   private readonly api = inject(SearchStatsApi);
   private readonly hub = inject(AppHubService);
   private readonly toast = inject(ToastService);
+  private readonly confirmService = inject(ConfirmService);
   private readonly pagination = inject(PaginationService);
   private initialLoad = true;
 
@@ -88,7 +108,7 @@ export class SearchesTabComponent {
     defaultValue: null,
   });
 
-  readonly summary = computed(() => this.summaryResource.value());
+  readonly summary = computed(() => this.summaryResource.hasValue() ? this.summaryResource.value() : null);
 
   readonly sortedInstanceStats = computed(() =>
     [...(this.summary()?.perInstanceStats ?? [])].sort((a, b) => {
@@ -98,10 +118,13 @@ export class SearchesTabComponent {
   );
 
   readonly selectedInstanceId = signal<string>('');
+  readonly resettingIds = signal<ReadonlySet<string>>(new Set());
+  readonly previewInstance = signal<InstanceSearchStat | null>(null);
+  readonly previewOpen = signal(false);
   readonly instanceOptions = computed<SelectOption[]>(() => {
     return [
       { label: 'All Instances', value: '' },
-      ...(this.summaryResource.value()?.perInstanceStats ?? []).map((st) => ({ label: st.instanceName, value: st.instanceId })),
+      ...(this.summaryResource.hasValue() ? (this.summaryResource.value()?.perInstanceStats ?? []) : []).map((st) => ({ label: st.instanceName, value: st.instanceId })),
     ];
   });
 
@@ -111,22 +134,31 @@ export class SearchesTabComponent {
   readonly sortDirection = signal<SortDirection>(DEFAULT_SORT_DIRECTION);
 
   // Applied filters drive the query; draft lives inside the open drawer.
-  readonly applied = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly draft = signal<AdvancedFilters>({ ...EMPTY_FILTERS });
-  readonly drawerOpen = signal(false);
+  private readonly filters = createFilterDrawer<AdvancedFilters>(EMPTY_FILTERS);
+  readonly applied = this.filters.applied;
+  readonly draft = this.filters.draft;
+  readonly drawerOpen = this.filters.drawerOpen;
 
   readonly eventsPage = signal(1);
-  readonly pageSize = signal(this.pagination.getPageSize(SearchesTabComponent.PAGE_SIZE_KEY, 50));
+  readonly pageSize = signal(
+    this.pagination.getPageSize(PAGE_SIZE_STORAGE_KEYS.seekerSearches, PaginationService.DEFAULT_PAGE_SIZE),
+  );
 
-  private readonly eventsParams = computed<SearchEventsQuery>(() => {
+  private readonly eventsParams = computed<SearchEventsQuery | undefined>(() => {
     const instanceId = this.selectedInstanceId() || undefined;
     const search = this.searchQuery() || undefined;
     const a = this.applied();
 
     let cycleId: string | undefined;
     if (a.cycleFilter === 'current' && instanceId) {
+      if (!this.summaryResource.hasValue()) {
+        return undefined;
+      }
       const instance = this.summaryResource.value()?.perInstanceStats.find((s) => s.instanceId === instanceId);
-      cycleId = instance?.currentCycleId ?? undefined;
+      if (!instance?.currentCycleId) {
+        return undefined;
+      }
+      cycleId = instance.currentCycleId;
     }
 
     const triToBool = (v: TriState): boolean | undefined => (v === 'any' ? undefined : v === 'true');
@@ -142,6 +174,7 @@ export class SearchesTabComponent {
       searchStatus: a.statuses.length ? a.statuses : undefined,
       searchType: a.searchType || undefined,
       searchReason: a.searchReason || undefined,
+      contentKind: a.contentKind || undefined,
       grabbed: triToBool(a.grabbed),
     };
   });
@@ -152,8 +185,8 @@ export class SearchesTabComponent {
     defaultValue: { items: [], page: 1, pageSize: 50, totalCount: 0, totalPages: 0 } as PaginatedResult<SearchEvent>,
   });
 
-  readonly events = computed(() => this.eventsResource.value().items);
-  readonly eventsTotalRecords = computed(() => this.eventsResource.value().totalCount);
+  readonly events = computed(() => this.eventsResource.hasValue() ? this.eventsResource.value().items : []);
+  readonly eventsTotalRecords = computed(() => this.eventsResource.hasValue() ? this.eventsResource.value().totalCount : 0);
 
   readonly sortOptions: SelectOption[] = [
     { label: 'Timestamp', value: SearchEventsSortBy.Timestamp },
@@ -186,6 +219,14 @@ export class SearchesTabComponent {
     { label: 'Replacement', value: SeekerSearchReason.Replacement },
   ];
 
+  readonly contentKindOptions: SelectOption[] = [
+    { label: 'Any', value: '' },
+    { label: 'Standard', value: SeekerContentKind.Standard },
+    { label: 'Daily', value: SeekerContentKind.Daily },
+    { label: 'Anime', value: SeekerContentKind.Anime },
+    { label: 'Special', value: SeekerContentKind.Special },
+  ];
+
   readonly triStateOptions: SelectOption[] = [
     { label: 'Any', value: 'any' },
     { label: 'Yes', value: 'true' },
@@ -194,17 +235,7 @@ export class SearchesTabComponent {
 
   readonly statusOptions = STATUS_OPTIONS;
 
-  readonly activeFilterCount = computed(() => {
-    const a = this.applied();
-    let n = 0;
-    if (a.instanceId) n++;
-    if (a.cycleFilter !== EMPTY_FILTERS.cycleFilter) n++;
-    if (a.statuses.length) n++;
-    if (a.searchType) n++;
-    if (a.searchReason) n++;
-    if (a.grabbed !== 'any') n++;
-    return n;
-  });
+  readonly activeFilterCount = this.filters.activeCount;
 
   constructor() {
     effect(() => {
@@ -217,13 +248,15 @@ export class SearchesTabComponent {
       this.eventsResource.reload();
     });
     effect(() => {
-      if (this.summaryResource.error()) {
-        this.toast.error('Failed to load search stats');
+      const err = this.summaryResource.error();
+      if (err) {
+        this.toast.error(`Failed to load search stats: ${err.message}`);
       }
     });
     effect(() => {
-      if (this.eventsResource.error()) {
-        this.toast.error('Failed to load search events');
+      const err = this.eventsResource.error();
+      if (err) {
+        this.toast.error(`Failed to load search events: ${err.message}`);
       }
     });
   }
@@ -247,30 +280,28 @@ export class SearchesTabComponent {
   }
 
   readonly onPageSizeChange = this.pagination.createPageSizeHandler(
-    SearchesTabComponent.PAGE_SIZE_KEY,
+    PAGE_SIZE_STORAGE_KEYS.seekerSearches,
     this.pageSize,
     this.eventsPage,
   );
 
   openFilters(): void {
-    this.draft.set({ ...this.applied(), instanceId: this.selectedInstanceId() });
-    this.drawerOpen.set(true);
+    this.filters.open();
+    this.filters.updateDraft('instanceId', this.selectedInstanceId());
   }
 
   resetFilters(): void {
-    this.draft.set({ ...EMPTY_FILTERS });
+    this.filters.reset();
   }
 
   applyFilters(): void {
-    const draft = { ...this.draft() };
-    this.applied.set(draft);
-    this.selectedInstanceId.set(draft.instanceId);
-    this.drawerOpen.set(false);
+    this.filters.apply();
+    this.selectedInstanceId.set(this.filters.applied().instanceId);
     this.eventsPage.set(1);
   }
 
   toggleStatus(value: SearchCommandStatus): void {
-    this.draft.update(d => {
+    this.filters.draft.update(d => {
       const has = d.statuses.includes(value);
       return { ...d, statuses: has ? d.statuses.filter(s => s !== value) : [...d.statuses, value] };
     });
@@ -281,7 +312,7 @@ export class SearchesTabComponent {
   }
 
   updateDraft<K extends keyof AdvancedFilters>(key: K, value: AdvancedFilters[K]): void {
-    this.draft.update(d => {
+    this.filters.draft.update(d => {
       const next = { ...d, [key]: value };
       // 'Current Cycle' only makes sense against a specific instance — clearing
       // the instance must fall the cycle filter back to 'All Time'.
@@ -297,76 +328,69 @@ export class SearchesTabComponent {
     this.eventsResource.reload();
   }
 
-  searchTypeSeverity(type: SeekerSearchType): 'info' | 'warning' {
-    return type === SeekerSearchType.Replacement ? 'warning' : 'info';
+  private finishReset(instanceId: string): void {
+    this.resettingIds.update((ids) => {
+      const next = new Set(ids);
+      next.delete(instanceId);
+      return next;
+    });
   }
 
-  instanceTypeSeverity(type: string): BadgeSeverity {
-    if (type === 'Radarr') return 'warning';
-    if (type === 'Sonarr') return 'info';
-    return 'default';
+  openPreview(inst: InstanceSearchStat): void {
+    this.previewInstance.set(inst);
+    this.previewOpen.set(true);
   }
 
-  searchStatusSeverity(status: string): BadgeSeverity {
-    switch (status) {
-      case 'Completed': return 'success';
-      case 'Failed': return 'error';
-      case 'TimedOut': return 'warning';
-      case 'Started': return 'info';
-      default: return 'default';
+  async resetCycle(inst: InstanceSearchStat): Promise<void> {
+    const confirmed = await this.confirmService.confirm({
+      title: 'Reset Cycle',
+      message: `Start a new search cycle for "${inst.instanceName}"? Items searched in this cycle become eligible again, and the minimum cycle time is skipped once.`,
+      confirmLabel: 'Reset',
+      destructive: true,
+    });
+    if (!confirmed) {
+      return;
     }
+
+    this.resettingIds.update((ids) => new Set(ids).add(inst.instanceId));
+    this.api.resetCycle(inst.instanceId).subscribe({
+      next: () => {
+        this.finishReset(inst.instanceId);
+        this.toast.success(`Cycle reset for ${inst.instanceName}`);
+        this.summaryResource.reload();
+      },
+      error: (err: ApiError) => {
+        this.finishReset(inst.instanceId);
+        this.toast.error(err.message);
+      },
+    });
   }
 
-  formatGrabbedItems(items: string[]): string {
-    return items.join(', ');
-  }
+  readonly searchTypeSeverity = searchTypeSeverity;
+  readonly instanceTypeSeverity = instanceTypeSeverity;
+  readonly searchStatusSeverity = searchStatusSeverity;
+  readonly formatGrabbedItems = formatGrabbedItems;
+  readonly formatSearchReason = formatSearchReason;
+  readonly searchReasonSeverity = searchReasonSeverity;
+  readonly cycleProgress = cycleProgress;
+  readonly instanceHealthWarning = instanceHealthWarning;
+  readonly funnelStages = funnelStages;
 
-  formatSearchReason(reason: string): string {
-    switch (reason) {
-      case SeekerSearchReason.Missing: return 'Missing';
-      case SeekerSearchReason.QualityCutoffNotMet: return 'Cutoff Unmet';
-      case SeekerSearchReason.CustomFormatScoreBelowCutoff: return 'CF Below Cutoff';
-      case SeekerSearchReason.Replacement: return 'Replacement';
-      default: return reason;
+  cycleDuration(inst: InstanceSearchStat): string {
+    const { cycleStartedAt, cycleCompletedAt } = inst;
+    if (!cycleStartedAt) {
+      return '—';
     }
+    return cycleCompletedAt
+      ? formatDurationBetween(cycleStartedAt, cycleCompletedAt)
+      : formatCycleDuration(cycleStartedAt);
   }
 
-  searchReasonSeverity(reason: string): BadgeSeverity {
-    switch (reason) {
-      case SeekerSearchReason.Missing: return 'error';
-      case SeekerSearchReason.QualityCutoffNotMet: return 'warning';
-      case SeekerSearchReason.CustomFormatScoreBelowCutoff: return 'warning';
-      case SeekerSearchReason.Replacement: return 'info';
-      default: return 'default';
+  lastCycleDuration(inst: InstanceSearchStat): string {
+    const { lastCycleStartedAt, lastCycleCompletedAt } = inst;
+    if (!lastCycleStartedAt || !lastCycleCompletedAt) {
+      return '—';
     }
-  }
-
-  cycleProgress(inst: InstanceSearchStat): number {
-    if (!inst.cycleItemsTotal) return 0;
-    return Math.min(100, Math.round((inst.cycleItemsSearched / inst.cycleItemsTotal) * 100));
-  }
-
-  instanceHealthWarning(stat: InstanceSearchStat): string | null {
-    if (!stat.lastSearchedAt && stat.totalSearchCount === 0) {
-      return 'Never searched';
-    }
-    return null;
-  }
-
-  formatCycleDuration(cycleStartedAt: string): string {
-    const start = new Date(cycleStartedAt);
-    const now = new Date();
-    const diffMs = now.getTime() - start.getTime();
-    const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
-    const diffHours = Math.floor((diffMs % (1000 * 60 * 60 * 24)) / (1000 * 60 * 60));
-
-    if (diffDays > 0) {
-      return `${diffDays}d ${diffHours}h`;
-    }
-    if (diffHours > 0) {
-      return `${diffHours}h`;
-    }
-    const diffMinutes = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
-    return `${diffMinutes}m`;
+    return formatDurationBetween(lastCycleStartedAt, lastCycleCompletedAt);
   }
 }

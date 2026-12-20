@@ -1,12 +1,13 @@
 ﻿using Cleanuparr.Domain.Entities.Arr;
 using Cleanuparr.Domain.Entities.Arr.Queue;
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Infrastructure.Features.Context;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Consumers;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Interfaces;
 using Cleanuparr.Infrastructure.Features.DownloadRemover.Models;
+using Cleanuparr.Infrastructure.Features.DryRun;
 using Cleanuparr.Infrastructure.Tests.TestHelpers;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
-using MassTransit;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
@@ -19,59 +20,58 @@ public class DownloadRemoverConsumerTests
 {
     private readonly ILogger<DownloadRemoverConsumer> _logger;
     private readonly IQueueItemRemover _queueItemRemover;
+    private readonly DryRunActivity _dryRunActivity;
     private readonly DownloadRemoverConsumer _consumer;
 
     public DownloadRemoverConsumerTests()
     {
         _logger = Substitute.For<ILogger<DownloadRemoverConsumer>>();
         _queueItemRemover = Substitute.For<IQueueItemRemover>();
-        _consumer = new DownloadRemoverConsumer(_logger, _queueItemRemover);
+        _dryRunActivity = new DryRunActivity();
+        _consumer = new DownloadRemoverConsumer(_logger, _queueItemRemover, _dryRunActivity);
     }
 
-    #region Consume Tests
+    #region HandleAsync Tests
 
     [Fact]
-    public async Task Consume_CallsRemoveQueueItemAsync()
+    public async Task HandleAsync_CallsRemoveQueueItemAsync()
     {
         // Arrange
         var request = CreateRemoveRequest();
-        var context = CreateConsumeContext(request);
 
         _queueItemRemover
             .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
             .Returns(Task.CompletedTask);
 
         // Act
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
         await _queueItemRemover.Received(1).RemoveQueueItemAsync(request);
     }
 
     [Fact]
-    public async Task Consume_WhenRemoverThrows_LogsErrorAndDoesNotRethrow()
+    public async Task HandleAsync_WhenRemoverThrows_LogsErrorAndDoesNotRethrow()
     {
         // Arrange
         var request = CreateRemoveRequest();
-        var context = CreateConsumeContext(request);
 
         _queueItemRemover
             .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
             .ThrowsAsync(new Exception("Remove failed"));
 
         // Act - Should not throw
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
-        _logger.ReceivedLogContaining(LogLevel.Error, "failed to remove queue item");
+        _logger.HasLogContaining(LogLevel.Error, "failed to remove queue item").ShouldBeTrue();
     }
 
     [Fact]
-    public async Task Consume_PassesCorrectRequestToRemover()
+    public async Task HandleAsync_PassesCorrectRequestToRemover()
     {
         // Arrange
         var request = CreateRemoveRequest();
-        var context = CreateConsumeContext(request);
         QueueItemRemoveRequest? capturedRequest = null;
 
         _queueItemRemover
@@ -80,7 +80,7 @@ public class DownloadRemoverConsumerTests
             .AndDoes(ci => capturedRequest = ci.Arg<QueueItemRemoveRequest>());
 
         // Act
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
         capturedRequest.ShouldNotBeNull();
@@ -91,7 +91,99 @@ public class DownloadRemoverConsumerTests
     }
 
     [Fact]
-    public async Task Consume_WithRemoveFromClientTrue_PassesCorrectly()
+    public async Task HandleAsync_WithDryRunRequest_SetsStickyDryRunBeforeRemoving()
+    {
+        // Arrange
+        var request = CreateRemoveRequest() with { IsDryRun = true };
+        bool observedDryRun = false;
+
+        _queueItemRemover
+            .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
+            .Returns(Task.CompletedTask)
+            .AndDoes(_ => observedDryRun = ContextProvider.IsDryRunSticky());
+
+        // Act
+        await _consumer.HandleAsync(request);
+
+        // Assert
+        observedDryRun.ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithDryRunRequest_RequestsAPurgeAfterRemoving()
+    {
+        // Arrange
+        var request = CreateRemoveRequest() with { IsDryRun = true };
+
+        _queueItemRemover
+            .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
+            .Returns(Task.CompletedTask);
+
+        // Act
+        await _consumer.HandleAsync(request);
+
+        // Assert
+        (await _dryRunActivity.WaitForPurgeRequestAsync(CancellationToken.None)).ShouldBeTrue();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithLiveRequest_RequestsNoPurge()
+    {
+        // Arrange
+        var request = CreateRemoveRequest() with { IsDryRun = false };
+
+        _queueItemRemover
+            .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
+            .Returns(Task.CompletedTask);
+
+        // Act
+        await _consumer.HandleAsync(request);
+
+        // Assert
+        Task<bool> waitTask = _dryRunActivity.WaitForPurgeRequestAsync(CancellationToken.None).AsTask();
+        await Task.Yield();
+        waitTask.IsCompleted.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithDryRunRequest_WhenRemoverThrows_ExitsActivity()
+    {
+        // Arrange
+        QueueItemRemoveRequest request = CreateRemoveRequest() with { IsDryRun = true };
+
+        _queueItemRemover
+            .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
+            .ThrowsAsync(new Exception("Remove failed"));
+
+        // Act
+        await _consumer.HandleAsync(request);
+
+        // Assert
+        _dryRunActivity.IsActive.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithLiveRequest_NeverEntersActivity()
+    {
+        // Arrange
+        QueueItemRemoveRequest request = CreateRemoveRequest() with { IsDryRun = false };
+        bool activeDuringRemoval = false;
+
+        _queueItemRemover
+            .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
+            .Returns(Task.CompletedTask)
+            .AndDoes(_ => activeDuringRemoval = _dryRunActivity.IsActive);
+
+        // Act
+        await _consumer.HandleAsync(request);
+
+        // Assert
+        activeDuringRemoval.ShouldBeFalse();
+        _dryRunActivity.IsActive.ShouldBeFalse();
+    }
+
+    [Fact]
+    public async Task HandleAsync_WithRemoveFromClientTrue_PassesCorrectly()
     {
         // Arrange
         var request = new QueueItemRemoveRequest
@@ -104,16 +196,16 @@ public class DownloadRemoverConsumerTests
                 RemoveFromClient = true,
             },
             DeleteReason = DeleteReason.Stalled,
-            JobRunId = Guid.NewGuid()
+            JobRunId = Guid.NewGuid(),
+            IsDryRun = false,
         };
-        var context = CreateConsumeContext(request);
 
         _queueItemRemover
             .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
             .Returns(Task.CompletedTask);
 
         // Act
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
         await _queueItemRemover.Received(1).RemoveQueueItemAsync(
@@ -123,7 +215,7 @@ public class DownloadRemoverConsumerTests
     }
 
     [Fact]
-    public async Task Consume_WithDifferentDeleteReasons_HandlesCorrectly()
+    public async Task HandleAsync_WithDifferentDeleteReasons_HandlesCorrectly()
     {
         // Arrange
         var request = new QueueItemRemoveRequest
@@ -136,16 +228,16 @@ public class DownloadRemoverConsumerTests
                 RemoveFromClient = false,
             },
             DeleteReason = DeleteReason.FailedImport,
-            JobRunId = Guid.NewGuid()
+            JobRunId = Guid.NewGuid(),
+            IsDryRun = false,
         };
-        var context = CreateConsumeContext(request);
 
         _queueItemRemover
             .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
             .Returns(Task.CompletedTask);
 
         // Act
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
         await _queueItemRemover.Received(1).RemoveQueueItemAsync(
@@ -154,7 +246,7 @@ public class DownloadRemoverConsumerTests
     }
 
     [Fact]
-    public async Task Consume_WithDifferentInstanceTypes_HandlesCorrectly()
+    public async Task HandleAsync_WithDifferentInstanceTypes_HandlesCorrectly()
     {
         // Arrange
         var request = new QueueItemRemoveRequest
@@ -167,16 +259,16 @@ public class DownloadRemoverConsumerTests
                 RemoveFromClient = true,
             },
             DeleteReason = DeleteReason.SlowSpeed,
-            JobRunId = Guid.NewGuid()
+            JobRunId = Guid.NewGuid(),
+            IsDryRun = false,
         };
-        var context = CreateConsumeContext(request);
 
         _queueItemRemover
             .RemoveQueueItemAsync(Arg.Any<QueueItemRemoveRequest>())
             .Returns(Task.CompletedTask);
 
         // Act
-        await _consumer.Consume(context);
+        await _consumer.HandleAsync(request);
 
         // Assert
         await _queueItemRemover.Received(1).RemoveQueueItemAsync(
@@ -199,7 +291,8 @@ public class DownloadRemoverConsumerTests
                 RemoveFromClient = true,
             },
             DeleteReason = DeleteReason.Stalled,
-            JobRunId = Guid.NewGuid()
+            JobRunId = Guid.NewGuid(),
+            IsDryRun = false,
         };
     }
 
@@ -225,12 +318,6 @@ public class DownloadRemoverConsumerTests
         };
     }
 
-    private static ConsumeContext<QueueItemRemoveRequest> CreateConsumeContext(QueueItemRemoveRequest message)
-    {
-        var context = Substitute.For<ConsumeContext<QueueItemRemoveRequest>>();
-        context.Message.Returns(message);
-        return context;
-    }
 
     #endregion
 }

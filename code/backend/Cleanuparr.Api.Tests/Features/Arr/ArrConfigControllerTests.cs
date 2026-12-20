@@ -3,11 +3,13 @@ using Cleanuparr.Api.Features.Arr.Contracts.Requests;
 using Cleanuparr.Api.Features.Arr.Controllers;
 using Cleanuparr.Api.Tests.TestHelpers;
 using Cleanuparr.Domain.Enums;
+using Cleanuparr.Domain.Exceptions;
 using Cleanuparr.Infrastructure.Events.Interfaces;
-using Cleanuparr.Infrastructure.Features.Arr.Dtos;
+using Cleanuparr.Api.Features.Arr.Contracts.Responses;
 using Cleanuparr.Infrastructure.Features.Arr.Interfaces;
 using Cleanuparr.Persistence;
 using Cleanuparr.Persistence.Models.Configuration.Arr;
+using Cleanuparr.Persistence.Models.State;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -53,6 +55,7 @@ public class ArrConfigControllerTests : IDisposable
     [InlineData(InstanceType.Whisparr)]
     [InlineData(InstanceType.Sportarr)]
     [InlineData(InstanceType.LazyLibrarian)]
+    [InlineData(InstanceType.Chaptarr)]
     public async Task GetArrConfig_AllTypes_ReturnOk(InstanceType type)
     {
         // Act
@@ -60,7 +63,7 @@ public class ArrConfigControllerTests : IDisposable
 
         // Assert
         var ok = result.ShouldBeOfType<OkObjectResult>();
-        var dto = ok.Value.ShouldBeOfType<ArrConfigDto>();
+        var dto = ok.Value.ShouldBeOfType<ArrConfigResponse>();
         dto.Type.ShouldBe(type);
     }
 
@@ -79,7 +82,7 @@ public class ArrConfigControllerTests : IDisposable
 
         // Assert
         var ok = result.ShouldBeOfType<OkObjectResult>();
-        var dto = ok.Value.ShouldBeOfType<ArrConfigDto>();
+        var dto = ok.Value.ShouldBeOfType<ArrConfigResponse>();
         dto.Instances[0].Name.ShouldBe("a");
         dto.Instances[1].Name.ShouldBe("z");
     }
@@ -103,17 +106,58 @@ public class ArrConfigControllerTests : IDisposable
         saved.FailedImportMaxStrikes.ShouldBe((short)7);
     }
 
-    [Fact]
-    public async Task UpdateSonarrConfig_DefaultStrikes_PassesThrough()
+    [Theory]
+    [InlineData(InstanceType.Sonarr)]
+    [InlineData(InstanceType.Radarr)]
+    [InlineData(InstanceType.Lidarr)]
+    [InlineData(InstanceType.Readarr)]
+    [InlineData(InstanceType.Whisparr)]
+    [InlineData(InstanceType.Sportarr)]
+    [InlineData(InstanceType.LazyLibrarian)]
+    [InlineData(InstanceType.Chaptarr)]
+    public async Task UpdateConfig_AllTypes_PersistsFailedImportMaxStrikes(InstanceType type)
     {
-        // ArrConfig.Validate is currently a no-op; -1 (the default disabled value) is accepted
-        var request = new UpdateArrConfigRequest { FailedImportMaxStrikes = -1 };
+        // Arrange
+        UpdateArrConfigRequest request = new() { FailedImportMaxStrikes = 7 };
+
+        // Act
+        IActionResult result = await DispatchUpdateConfig(type, request);
+
+        // Assert
+        result.ShouldBeOfType<OkObjectResult>();
+        ArrConfig saved = await _dataContext.ArrConfigs.AsNoTracking().FirstAsync(c => c.Type == type);
+        saved.FailedImportMaxStrikes.ShouldBe((short)7);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(0)]
+    [InlineData(3)]
+    public async Task UpdateSonarrConfig_ValidStrikes_PersistsValue(short strikes)
+    {
+        // Arrange
+        var request = new UpdateArrConfigRequest { FailedImportMaxStrikes = strikes };
 
         // Act
         var result = await _controller.UpdateSonarrConfig(request);
 
         // Assert
         result.ShouldBeOfType<OkObjectResult>();
+        var saved = await _dataContext.ArrConfigs.AsNoTracking().FirstAsync(c => c.Type == InstanceType.Sonarr);
+        saved.FailedImportMaxStrikes.ShouldBe(strikes);
+    }
+
+    [Theory]
+    [InlineData(-2)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task UpdateSonarrConfig_InvalidStrikes_ThrowsValidationException(short strikes)
+    {
+        // Arrange
+        var request = new UpdateArrConfigRequest { FailedImportMaxStrikes = strikes };
+
+        // Act & Assert
+        await Should.ThrowAsync<CustomValidationException>(() => _controller.UpdateSonarrConfig(request));
     }
 
     #endregion
@@ -137,7 +181,7 @@ public class ArrConfigControllerTests : IDisposable
 
         // Assert
         var created = result.ShouldBeOfType<CreatedAtActionResult>();
-        var dto = created.Value.ShouldBeOfType<ArrInstanceDto>();
+        var dto = created.Value.ShouldBeOfType<ArrInstanceResponse>();
         dto.Name.ShouldBe("test");
         var sonarrConfig = await _dataContext.ArrConfigs
             .Include(c => c.Instances)
@@ -158,7 +202,7 @@ public class ArrConfigControllerTests : IDisposable
         };
 
         // Act / Assert
-        await Should.ThrowAsync<Cleanuparr.Domain.Exceptions.ValidationException>(
+        await Should.ThrowAsync<Cleanuparr.Domain.Exceptions.CustomValidationException>(
             () => _controller.CreateSonarrInstance(request));
     }
 
@@ -257,6 +301,36 @@ public class ArrConfigControllerTests : IDisposable
         // Assert
         result.ShouldBeOfType<NoContentResult>();
         (await _dataContext.ArrInstances.CountAsync(i => i.Id == instance.Id)).ShouldBe(0);
+    }
+
+    [Fact]
+    public async Task DeleteSonarrInstance_Existing_RemovesSeekerCycles()
+    {
+        // Arrange
+        var sonarr = await _dataContext.ArrConfigs.FirstAsync(c => c.Type == InstanceType.Sonarr);
+        var instance = new ArrInstance
+        {
+            Name = "doomed",
+            Url = new Uri("http://doomed:8989"),
+            ApiKey = "k",
+            ArrConfigId = sonarr.Id,
+            Enabled = true,
+        };
+        _dataContext.ArrInstances.Add(instance);
+        await _dataContext.SaveChangesAsync();
+
+        _eventsContext.SeekerCycles.AddRange(
+            new SeekerCycle { ArrInstanceId = instance.Id },
+            new SeekerCycle { ArrInstanceId = Guid.NewGuid() });
+        await _eventsContext.SaveChangesAsync();
+
+        // Act
+        var result = await _controller.DeleteSonarrInstance(instance.Id);
+
+        // Assert
+        result.ShouldBeOfType<NoContentResult>();
+        (await _eventsContext.SeekerCycles.CountAsync(c => c.ArrInstanceId == instance.Id)).ShouldBe(0);
+        (await _eventsContext.SeekerCycles.CountAsync()).ShouldBe(1);
     }
 
     [Fact]
@@ -414,6 +488,7 @@ public class ArrConfigControllerTests : IDisposable
     [InlineData(InstanceType.Whisparr)]
     [InlineData(InstanceType.Sportarr)]
     [InlineData(InstanceType.LazyLibrarian)]
+    [InlineData(InstanceType.Chaptarr)]
     public async Task InstanceRoutes_AllTypes_CreateUpdateDeleteAndTest(InstanceType type)
     {
         // Arrange: every route delegates to the same helper, so this covers the wiring per type.
@@ -427,12 +502,12 @@ public class ArrConfigControllerTests : IDisposable
 
         // Act + Assert: create
         IActionResult created = await DispatchCreate(type, request);
-        ArrInstanceDto dto = created.ShouldBeOfType<CreatedAtActionResult>().Value.ShouldBeOfType<ArrInstanceDto>();
+        ArrInstanceResponse dto = created.ShouldBeOfType<CreatedAtActionResult>().Value.ShouldBeOfType<ArrInstanceResponse>();
 
         // Act + Assert: update
         Guid id = dto.Id.ShouldNotBeNull();
         IActionResult updated = await DispatchUpdate(type, id, request with { Name = "rewired" });
-        updated.ShouldBeOfType<OkObjectResult>().Value.ShouldBeOfType<ArrInstanceDto>().Name.ShouldBe("rewired");
+        updated.ShouldBeOfType<OkObjectResult>().Value.ShouldBeOfType<ArrInstanceResponse>().Name.ShouldBe("rewired");
 
         // Act + Assert: connection test
         IActionResult tested = await DispatchTest(type, new TestArrInstanceRequest
@@ -456,6 +531,19 @@ public class ArrConfigControllerTests : IDisposable
 
     #endregion
 
+    private Task<IActionResult> DispatchUpdateConfig(InstanceType type, UpdateArrConfigRequest request) => type switch
+    {
+        InstanceType.Sonarr => _controller.UpdateSonarrConfig(request),
+        InstanceType.Radarr => _controller.UpdateRadarrConfig(request),
+        InstanceType.Lidarr => _controller.UpdateLidarrConfig(request),
+        InstanceType.Readarr => _controller.UpdateReadarrConfig(request),
+        InstanceType.Whisparr => _controller.UpdateWhisparrConfig(request),
+        InstanceType.Sportarr => _controller.UpdateSportarrConfig(request),
+        InstanceType.LazyLibrarian => _controller.UpdateLazyLibrarianConfig(request),
+        InstanceType.Chaptarr => _controller.UpdateChaptarrConfig(request),
+        _ => throw new ArgumentOutOfRangeException(nameof(type)),
+    };
+
     private Task<IActionResult> DispatchCreate(InstanceType type, ArrInstanceRequest request) => type switch
     {
         InstanceType.Sonarr => _controller.CreateSonarrInstance(request),
@@ -465,6 +553,7 @@ public class ArrConfigControllerTests : IDisposable
         InstanceType.Whisparr => _controller.CreateWhisparrInstance(request),
         InstanceType.Sportarr => _controller.CreateSportarrInstance(request),
         InstanceType.LazyLibrarian => _controller.CreateLazyLibrarianInstance(request),
+        InstanceType.Chaptarr => _controller.CreateChaptarrInstance(request),
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
@@ -477,6 +566,7 @@ public class ArrConfigControllerTests : IDisposable
         InstanceType.Whisparr => _controller.UpdateWhisparrInstance(id, request),
         InstanceType.Sportarr => _controller.UpdateSportarrInstance(id, request),
         InstanceType.LazyLibrarian => _controller.UpdateLazyLibrarianInstance(id, request),
+        InstanceType.Chaptarr => _controller.UpdateChaptarrInstance(id, request),
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
@@ -489,6 +579,7 @@ public class ArrConfigControllerTests : IDisposable
         InstanceType.Whisparr => _controller.DeleteWhisparrInstance(id),
         InstanceType.Sportarr => _controller.DeleteSportarrInstance(id),
         InstanceType.LazyLibrarian => _controller.DeleteLazyLibrarianInstance(id),
+        InstanceType.Chaptarr => _controller.DeleteChaptarrInstance(id),
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
@@ -501,6 +592,7 @@ public class ArrConfigControllerTests : IDisposable
         InstanceType.Whisparr => _controller.TestWhisparrInstance(request),
         InstanceType.Sportarr => _controller.TestSportarrInstance(request),
         InstanceType.LazyLibrarian => _controller.TestLazyLibrarianInstance(request),
+        InstanceType.Chaptarr => _controller.TestChaptarrInstance(request),
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 
@@ -513,6 +605,7 @@ public class ArrConfigControllerTests : IDisposable
         InstanceType.Whisparr => _controller.GetWhisparrConfig(),
         InstanceType.Sportarr => _controller.GetSportarrConfig(),
         InstanceType.LazyLibrarian => _controller.GetLazyLibrarianConfig(),
+        InstanceType.Chaptarr => _controller.GetChaptarrConfig(),
         _ => throw new ArgumentOutOfRangeException(nameof(type)),
     };
 }
