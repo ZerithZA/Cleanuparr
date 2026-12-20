@@ -54,7 +54,7 @@ jobs:
   prepare:
     needs: stack-gate
     runs-on: ubuntu-latest
-    if: needs.stack-gate.outputs.run == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.repository == 'Cleanuparr/Cleanuparr' && needs.stack-gate.outputs.run == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     outputs:
       tags: ${{ steps.build-info.outputs.tags }}
       version: ${{ steps.build-info.outputs.version }}

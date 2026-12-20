@@ -16,6 +16,7 @@ permissions:
 
 jobs:
   dependency-review:
+    if: github.repository == 'Cleanuparr/Cleanuparr'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
