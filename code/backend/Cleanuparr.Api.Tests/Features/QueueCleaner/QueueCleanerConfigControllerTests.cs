@@ -348,4 +348,41 @@ public class QueueCleanerConfigControllerTests : IDisposable
         response.FailedImport.ForceImport.ShouldBeTrue();
         response.FailedImport.ForceImportMaxTries.ShouldBe((ushort)7);
     }
+
+    [Fact]
+    public async Task GetQueueCleanerConfig_ReturnsTheSavedAiImportSettings()
+    {
+        // Arrange
+        UpdateQueueCleanerConfigRequest request = new()
+        {
+            Enabled = true,
+            CronExpression = "0 0/5 * * * ?",
+            FailedImport = new FailedImportConfig(),
+            AiImport = new AiImportConfig
+            {
+                Enabled = true,
+                OllamaUrl = "http://ollama:11434",
+                Model = "llama3.1:8b",
+                ConfidenceThreshold = 80,
+                TimeoutSeconds = 20,
+                BreakerCooldownMinutes = 5,
+            },
+            IgnoredDownloads = [],
+        };
+
+        await _controller.UpdateQueueCleanerConfig(request);
+
+        // Act
+        IActionResult result = await _controller.GetQueueCleanerConfig();
+
+        // Assert
+        OkObjectResult ok = result.ShouldBeOfType<OkObjectResult>();
+        QueueCleanerConfigResponse response = ok.Value.ShouldBeOfType<QueueCleanerConfigResponse>();
+        response.AiImport.Enabled.ShouldBeTrue();
+        response.AiImport.OllamaUrl.ShouldBe("http://ollama:11434");
+        response.AiImport.Model.ShouldBe("llama3.1:8b");
+        response.AiImport.ConfidenceThreshold.ShouldBe(80);
+        response.AiImport.TimeoutSeconds.ShouldBe(20);
+        response.AiImport.BreakerCooldownMinutes.ShouldBe(5);
+    }
 }

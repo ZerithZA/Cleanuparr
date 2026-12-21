@@ -65,6 +65,7 @@ public class QueueCleanerResponseContractTests : IDisposable
 
         ResponseContract.Keys(result).ShouldBe(
         [
+            "aiImport",
             "cronExpression",
             "downloadingMetadataMaxStrikes",
             "enabled",

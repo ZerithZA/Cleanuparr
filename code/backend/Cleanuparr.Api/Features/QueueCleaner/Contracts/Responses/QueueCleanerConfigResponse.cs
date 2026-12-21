@@ -12,6 +12,8 @@ public sealed record QueueCleanerConfigResponse
 
     public required FailedImportConfigResponse FailedImport { get; init; }
 
+    public required AiImportConfigResponse AiImport { get; init; }
+
     public required IReadOnlyList<string> IgnoredDownloads { get; init; }
 
     public bool ProcessNoContentId { get; init; }
@@ -26,6 +28,7 @@ public sealed record QueueCleanerConfigResponse
         CronExpression = config.CronExpression,
         UseAdvancedScheduling = config.UseAdvancedScheduling,
         FailedImport = FailedImportConfigResponse.From(config.FailedImport),
+        AiImport = AiImportConfigResponse.From(config.AiImport),
         IgnoredDownloads = config.IgnoredDownloads,
         ProcessNoContentId = config.ProcessNoContentId,
         DownloadingMetadataMaxStrikes = config.DownloadingMetadataMaxStrikes,
